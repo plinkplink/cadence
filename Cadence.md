@@ -209,7 +209,7 @@ max_attempts   = 3          # transient-failure retries before status='error'
 backoff_base_s = 5          # exponential backoff between attempts
 
 [llm]
-base_url      = "http://192.168.50.142:11434/v1"  # Ollama on WSL2, over LAN (set real IP)
+base_url      = "http://192.168.50.142:11434/v1"  # Ollama on WSL2 over LAN — confirmed reachable
 model         = "qwen2.5:7b"
 gateway_token = ""          # optional; only if you front Ollama with an auth proxy
 
@@ -305,10 +305,12 @@ its tracks.
 - **Device sync** (my #6): udev auto-detect is the primary path — the player is on a
   Debian USB port 3 ft away. **udev cannot run a long rsync inline** (it kills long `RUN=`
   processes), so the rule tags the device (`TAG+="systemd"`, `ENV{SYSTEMD_WANTS}=...`) to
-  start a systemd **oneshot** service that does the work. The oneshot rsyncs `/library` to
-  `[device].mount` respecting `size_cap_gb` (rotate oldest out when over cap) and **produces
-  the FAT32-safe `Artist - Title.ext` filenames here**, from cleaned tags — this is the one
-  place the FAT32 sanitizer belongs. Keep a dashboard "Sync now" button as a manual
+  start a systemd **oneshot** service that does the work. The oneshot copies **only
+  `status='ready'` tracks** (queried from the DB by `filepath` — never blind-rsync the
+  library dir, which could grab a still-downloading file) to `[device].mount` respecting
+  `size_cap_gb` (rotate oldest out when over cap) and **produces the FAT32-safe
+  `Artist - Title.ext` filenames here**, from cleaned tags — this is the one place the
+  FAT32 sanitizer belongs. Keep a dashboard "Sync now" button as a manual
   complement. Confirm the player mounts FAT32 and capture its stable automount path/label
   before wiring the rule.
 **Gate:** Dashboard builds a tempo-banded playlist; plugging the device in triggers a sync
