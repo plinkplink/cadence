@@ -1,0 +1,17 @@
+# Keeps yt-dlp current by upgrading the PINNED dependency inside the uv environment
+# (§8/§11: NOT standalone `yt-dlp -U`, which corrupts a uv-managed install).
+# Paired with cadence-ytdlp-update.timer.
+
+[Unit]
+Description=Cadence: update pinned yt-dlp in the uv environment
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=plink
+WorkingDirectory=/home/plink/Cadence
+# Bump yt-dlp to the latest allowed by pyproject and re-lock, then restart the helper.
+ExecStart=/home/plink/.local/bin/uv lock --upgrade-package yt-dlp
+ExecStart=/home/plink/.local/bin/uv sync
+ExecStartPost=/usr/bin/systemctl restart cadence.service

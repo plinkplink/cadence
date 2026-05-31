@@ -1,0 +1,81 @@
+"""SQLite access — connection-per-thread, WAL + busy_timeout (§6, §11).
+
+The frozen §6 schema is created verbatim. Each thread (the worker thread and every
+request handler) gets its own connection via thread-local storage; that, plus WAL and
+busy_timeout, is what keeps the two-accessor case from throwing `database is locked`.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from pathlib import Path
+
+# §6 — FROZEN SPINE. Do not reshape; later phases only populate nullable columns.
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tracks (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    youtube_id      TEXT NOT NULL UNIQUE,
+    source_url      TEXT NOT NULL,
+    raw_title       TEXT NOT NULL,
+    artist          TEXT,
+    title           TEXT,
+    album           TEXT,
+    year            INTEGER,
+    tags_cleaned    INTEGER NOT NULL DEFAULT 0,
+    duration_sec    REAL,
+    filepath        TEXT,
+    audio_format    TEXT,
+    audio_codec     TEXT,
+    bitrate_kbps    INTEGER,
+    bpm             REAL,
+    loudness_lufs   REAL,
+    loudness_done   INTEGER NOT NULL DEFAULT 0,
+    art_done        INTEGER NOT NULL DEFAULT 0,
+    fingerprint     TEXT,
+    trim_start_sec  REAL,
+    trim_end_sec    REAL,
+    playlist_id     INTEGER,
+    status          TEXT NOT NULL DEFAULT 'queued',
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    error_msg       TEXT,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    FOREIGN KEY (playlist_id) REFERENCES playlists(id)
+);
+CREATE INDEX IF NOT EXISTS idx_tracks_status ON tracks(status);
+
+CREATE TABLE IF NOT EXISTS playlists (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    youtube_playlist_id TEXT NOT NULL UNIQUE,
+    name                TEXT,
+    enabled             INTEGER NOT NULL DEFAULT 1,
+    last_checked_at     TEXT
+);
+"""
+
+
+class Database:
+    """Owns a db path and hands out one connection per accessing thread."""
+
+    def __init__(self, db_path: Path | str):
+        self.db_path = Path(db_path)
+        self._local = threading.local()
+
+    def conn(self) -> sqlite3.Connection:
+        c = getattr(self._local, "conn", None)
+        if c is None:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            c = sqlite3.connect(self.db_path, check_same_thread=False)
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA busy_timeout=5000")
+            c.execute("PRAGMA foreign_keys=ON")
+            self._local.conn = c
+        return c
+
+    def init(self) -> None:
+        """Create the §6 schema. Idempotent (IF NOT EXISTS)."""
+        conn = self.conn()
+        conn.executescript(SCHEMA)
+        conn.commit()

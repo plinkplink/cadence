@@ -1,0 +1,34 @@
+# Cadence config — copy to config.toml and edit for your host.
+# config.toml is gitignored (it points at machine-specific paths).
+
+[paths]
+library_dir = "/home/<user>/cadence/library"
+db_path     = "/home/<user>/cadence/cadence.db"
+
+[download]
+transcode      = "native"   # "native" (keep Opus/M4A — best quality, smallest) | "mp3"
+mp3_bitrate    = "256k"
+yt_dlp_archive = "/home/<user>/cadence/archive.txt"
+
+[server]
+host = "0.0.0.0"            # Debian LAN host; ufw-allow this port
+port = 8765
+
+[worker]
+max_attempts   = 3          # transient-failure retries before status='error'
+backoff_base_s = 5          # exponential backoff base (seconds) between attempts
+
+[llm]
+base_url      = "http://192.168.50.142:11434/v1"  # Ollama on WSL2 over LAN (Phase 2)
+model         = "qwen2.5:7b"
+gateway_token = ""          # optional; only if you front Ollama with an auth proxy
+
+[bpm]
+default_band = [165, 175]  # running cadence target (Phase 2)
+
+[device]
+mount       = "/media/<user>/<label>"  # udev automount path of the FAT32 player (Phase 4)
+size_cap_gb = 60                        # leave headroom under 64
+
+[loudness]
+target_lufs = -16          # single-device default; -14 if mixing w/ streaming sources (Phase 2)

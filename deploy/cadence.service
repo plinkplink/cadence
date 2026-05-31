@@ -1,0 +1,21 @@
+# Cadence helper — FastAPI + in-process worker thread (§8 Phase 1: "Run as a systemd service").
+# Install: copy to /etc/systemd/system/, then:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now cadence
+# Remember to `ufw allow 8765/tcp` (or your [server].port) on the LAN.
+
+[Unit]
+Description=Cadence helper (YouTube -> offline audio library)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=plink
+WorkingDirectory=/home/plink/Cadence
+# uv runs the pinned, locked environment; `cadence` is the [project.scripts] entry point.
+ExecStart=/home/plink/.local/bin/uv run cadence
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
