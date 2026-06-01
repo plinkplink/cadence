@@ -20,7 +20,7 @@ backoff_base_s = 5          # exponential backoff base (seconds) between attempt
 
 [llm]
 base_url      = "http://192.168.50.142:11434/v1"  # Ollama on WSL2 over LAN (Phase 2)
-model         = "qwen2.5:7b"
+model         = "qwen3:30b-a3b"  # must be `ollama pull`-ed; needs JSON structured-output support
 gateway_token = ""          # optional; only if you front Ollama with an auth proxy
 
 [bpm]

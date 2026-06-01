@@ -9,7 +9,9 @@ capture stderr into `error_msg` — they never let a raw CalledProcessError esca
 from __future__ import annotations
 
 import json
+import re
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -153,3 +155,79 @@ def _to_float(v) -> float | None:
         return float(v)
     except (TypeError, ValueError):
         return None
+
+
+# --- Phase 2 enrichment: local DSP seam (loudness measure, BPM) ---------------
+#
+# Like download/probe, these are the only external-process / heavy-compute contact in
+# enrichment, so the gate test runs the real binaries on the committed fixture. Both raise
+# PipelineError on failure so the worker can isolate the fault and capture the message.
+
+
+def measure_loudness(path: Path, cfg: Config) -> float:
+    """Measure integrated loudness (LUFS) via ffmpeg's loudnorm analysis pass (§8 P2).
+
+    We *measure* and store the value (`loudness_lufs`); the gain is baked into the device
+    copy at Phase 4 export, keeping the library a pristine native-bitstream copy. The target
+    only frames loudnorm's measurement; we return the measured `input_i` regardless of it.
+    """
+    path = Path(path)
+    target = cfg.loudness.target_lufs
+    cmd = [
+        "ffmpeg", "-nostdin", "-hide_banner", "-i", str(path),
+        "-af", f"loudnorm=I={target}:TP=-1.5:LRA=11:print_format=json",
+        "-f", "null", "-",
+    ]
+    # loudnorm prints its JSON report to stderr; -f null discards the (unused) re-encode.
+    stderr = _run(cmd, timeout=300).stderr
+    measured = _parse_loudnorm_json(stderr)
+    lufs = _to_float(measured.get("input_i"))
+    if lufs is None:
+        raise PipelineError(f"loudnorm reported no input_i for {path}")
+    return lufs
+
+
+def _parse_loudnorm_json(stderr: str) -> dict:
+    """Extract the trailing JSON object loudnorm prints to stderr (after the log lines)."""
+    match = re.search(r"\{[^{}]*\}", stderr, re.DOTALL)
+    if not match:
+        raise PipelineError("could not find loudnorm JSON in ffmpeg output")
+    try:
+        return json.loads(match.group(0))
+    except json.JSONDecodeError as e:
+        raise PipelineError("loudnorm JSON was malformed") from e
+
+
+def detect_bpm(path: Path) -> float:
+    """Estimate tempo (BPM) with librosa (§5 primary).
+
+    Decode to a temp mono 22.05kHz WAV via ffmpeg first — this guarantees reliable opus
+    decode and sidesteps librosa/soundfile/audioread backend quirks; the static ffmpeg is
+    already the project's decode workhorse.
+    """
+    import librosa
+    from librosa.feature.rhythm import tempo as estimate_tempo
+
+    path = Path(path)
+    tmp = Path(tempfile.mkstemp(suffix=".wav", prefix="cadence-bpm-")[1])
+    try:
+        _run([
+            "ffmpeg", "-nostdin", "-hide_banner", "-y", "-loglevel", "error",
+            "-i", str(path), "-ac", "1", "-ar", "22050", str(tmp),
+        ], timeout=300)
+        try:
+            import numpy as np
+
+            y, sr = librosa.load(str(tmp), sr=None, mono=True)
+            # The global-tempo estimator (not beat_track) is the robust path for the single
+            # BPM number we store — beat_track collapses to 0 on signals it can't phase-lock.
+            tempo = estimate_tempo(y=y, sr=sr)
+            bpm = float(np.atleast_1d(tempo)[0])
+        except Exception as e:  # librosa surfaces a zoo of numeric/IO errors
+            raise PipelineError(f"librosa BPM detection failed for {path}: {e}") from e
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    if not bpm or bpm <= 0:
+        raise PipelineError(f"librosa returned no usable BPM for {path}")
+    return bpm

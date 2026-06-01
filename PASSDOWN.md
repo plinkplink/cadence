@@ -5,6 +5,23 @@ this file is the running log of "done / deferred / gotchas". Newest at top.
 
 ## State
 
+- **Phase 2 (processors) core-3: COMPLETE, gate (a) green.** Once the queue is empty the
+  worker runs a second drain tier over `ready` tracks: **loudness** (measure-only via ffmpeg
+  `loudnorm` analysis → `loudness_lufs`/`loudness_done`; gain is deferred to the Phase 4
+  device export, keeping the library a pristine native copy), **BPM** (librosa global-tempo
+  estimator → `bpm`), and **LLM tag cleanup** (Ollama, OpenAI-compatible, structured JSON +
+  validate-and-retry → `artist/title/album/year`, `tags_cleaned`, embedded in-file via
+  mutagen). Enrichment is keyed off the §6 flags so it's idempotent and self-healing; each
+  processor is fault-isolated (one failing doesn't block the others); a no-progress pass
+  throttles to the 5s poll interval. Deterministic default suite mocks only the LLM and runs
+  real ffmpeg/librosa/mutagen on the fixture (`tests/test_enrich.py`).
+  - **Deferred to a follow-up session (per locked decision):** album art (thumbnail +
+    MusicBrainz/Cover Art Archive) and dedup (fuzzy artist+title / fingerprint). Both depend
+    on clean tags (§8 mini-DAG), so they wait until tag cleanup is proven on real tracks.
+  - **Gate (b) for Phase 2: GREEN.** `test_real_enrichment_end_to_end` (smoke-marked) ran
+    the full real pipeline on this box — download → ffmpeg loudness → librosa BPM → live
+    Ollama tag cleanup → tags embedded — in ~31s (warm model). Run with
+    `uv run pytest -m smoke` (needs the LAN Ollama reachable + network for the download).
 - **Phase 1 (spine): COMPLETE, gate (a) green.** `POST /enqueue` → single serial worker
   thread → yt-dlp download → ffprobe → `status='ready'`. Verified end-to-end from the
   Windows browser button: a real track lands as `{youtube_id}.opus` and the row carries
@@ -25,7 +42,41 @@ this file is the running log of "done / deferred / gotchas". Newest at top.
       reprocess (schema's `audio_format` already accounts for it), or rely on the planned
       Shokz-style upgrade. This is spec §2 behavior, just flagged concretely here.
 
-## Gotchas learned this session
+## Gotchas learned this session (Phase 2)
+
+- **librosa `beat_track` is the wrong tool for a single BPM number** — it collapses to
+  `0.0` on signals it can't phase-lock (it returned 0 on both the tonal fixture and a clean
+  120-BPM click train). Use `librosa.feature.rhythm.tempo` (the global-tempo estimator)
+  instead; it returns ~117 on that click train. Also: `librosa.feature.rhythm` must be
+  **explicitly imported** (`from librosa.feature.rhythm import tempo`) — lazy-loader doesn't
+  reliably populate it via `librosa.feature.rhythm.tempo` attribute access.
+- `detect_bpm` decodes through **ffmpeg to a temp WAV first**, then librosa — this dodges
+  librosa/soundfile/audioread opus-decode flakiness and reuses the static ffmpeg.
+- **`uv`, `ffmpeg`, and the bpm decode all need `~/.local/bin` on PATH.** A bare shell here
+  doesn't have it; tests/CLI must run with `PATH="$HOME/.local/bin:$PATH"` (or via systemd
+  with the right `Environment=`). Symptom: `binary not found: ffmpeg` / `uv: command not found`.
+- Loudness is **measured, not applied** in Phase 2 (decision locked with the user): we store
+  the measured integrated LUFS; the actual gain gets baked into the device copy at Phase 4
+  sync. Re-targeting LUFS later is a re-export, not a library reprocess — and avoids a lossy
+  opus re-encode.
+- `httpx` moved from a dev-only dep to a **runtime** dep (it's now the Ollama client). The
+  Starlette TestClient deprecation warning about `httpx2` is harmless.
+- **Librarian model is now `qwen3:30b-a3b`** (was `qwen2.5:7b` in the spec, which isn't
+  pulled on the box). It returns clean JSON with no `<think>` leakage under
+  `response_format=json_object`. `llama3.3:70b-instruct-q4_K_M` is also pulled but **500s**
+  on the OpenAI-compatible `response_format` path — avoid it for the librarian.
+- **LLM timeout is 180s** (was 60s): a cold 30B model load into VRAM blew past 60s on first
+  call. Warm calls are a few seconds.
+- The librarian schema requires a string `artist`/`title`. A **non-music** clip (e.g. the
+  Phase 1 smoke URL "Me at the zoo") legitimately yields `artist: null` → schema-validation
+  failure after retries → `tags_cleaned` stays 0 (loudness/BPM still succeed; track stays
+  `ready`). The Phase 2 enrichment smoke test therefore uses a real music URL. If
+  non-music ingestion ever matters, make `artist` Optional and adjust the gate.
+- Smoke tests must use the **real** `[llm]` config — the conftest `cfg` fixture points llm
+  at `localhost` (nothing there); `test_real_enrichment_end_to_end` does
+  `replace(cfg, llm=load_config().llm)` to get the LAN endpoint while keeping tmp paths.
+
+## Gotchas learned (Phase 1)
 
 - A hand-backgrounded `uv run cadence` leaves an orphaned child holding the port if you
   `kill` the wrapper PID — use `Ctrl-C` in its terminal, or run it under systemd (clean tree

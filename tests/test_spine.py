@@ -18,8 +18,18 @@ from fastapi.testclient import TestClient
 from cadence import pipeline
 from cadence.app import create_app
 from cadence.enqueue import enqueue, extract_youtube_id
+from cadence.librarian import TagSet
 from cadence.pipeline import DownloadResult, PipelineError
 from cadence.worker import Worker
+
+# Deterministic enrichment seams so the spine tests stay offline (no real Ollama/DSP) and
+# focus on the download->ready transition; Phase 2 enrichment is covered by test_enrich.py.
+_FAKE_ENRICH = dict(
+    measure_loudness=lambda path, cfg: -16.0,
+    detect_bpm=lambda path: 120.0,
+    clean_tags=lambda raw_title, cfg: TagSet(artist="A", title="T"),
+    write_tags=lambda path, tags: None,
+)
 
 RICK = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 RICK_ID = "dQw4w9WgXcQ"
@@ -65,11 +75,18 @@ def _fake_download(fixture_audio: Path):
 
 def test_worker_drives_track_to_ready(db, cfg, fixture_audio):
     worker = Worker(db, cfg, download=_fake_download(fixture_audio),
-                    probe=pipeline.probe, sleep=lambda _s: None)
+                    probe=pipeline.probe, sleep=lambda _s: None, **_FAKE_ENRICH)
 
     result = enqueue(db, RICK)
-    assert worker.process_one() is True
-    assert worker.process_one() is False  # queue now empty
+    assert worker.process_one() is True   # download -> ready (the spine transition)
+
+    # The worker then enriches the ready track and settles; the download facts below are
+    # unaffected by enrichment.
+    for _ in range(5):
+        if not worker.process_one():
+            break
+    else:
+        raise AssertionError("worker did not settle")
 
     row = db.conn().execute("SELECT * FROM tracks WHERE id = ?", (result["id"],)).fetchone()
     assert row["status"] == "ready"

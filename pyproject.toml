@@ -8,6 +8,9 @@ dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
     "yt-dlp>=2025.1.1",        # pinned via uv.lock; bumped + `uv sync` on a systemd timer (NOT `yt-dlp -U`)
+    "httpx>=0.27",            # LLM librarian client (Ollama, OpenAI-compatible); also TestClient transport
+    "librosa>=0.10",          # BPM detection (§5 primary)
+    "mutagen>=1.47",          # embed cleaned tags across opus/m4a/mp3 containers
 ]
 
 [project.scripts]
@@ -16,7 +19,6 @@ cadence = "cadence.__main__:main"
 [dependency-groups]
 dev = [
     "pytest>=8",
-    "httpx>=0.27",            # FastAPI TestClient transport
 ]
 
 [build-system]
