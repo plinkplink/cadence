@@ -1,0 +1,15 @@
+# Cadence Phase 4 — fire a device sync when the running player is plugged in (§8 P4).
+#
+# Match by FILESYSTEM LABEL, never by vendor/product/serial: cheap players reuse those, and
+# the label is what makes "only MY player triggers this" reliable. Relabel the player's FAT32
+# partition once:   sudo fatlabel /dev/sdX1 RUNPLAYER   (must equal [device].label in config).
+#
+# udev MUST NOT run the rsync inline — it kills long-lived RUN= processes. So we only TAG the
+# device and hand off to a systemd oneshot (cadence-sync.service), which does the real work.
+#
+# Install:
+#   sudo cp deploy/99-cadence-runplayer.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload
+# Test the match without replugging:  udevadm test $(udevadm info -q path -n /dev/sdX1)
+
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_FS_LABEL}=="RUNPLAYER", TAG+="systemd", ENV{SYSTEMD_WANTS}="cadence-sync.service"

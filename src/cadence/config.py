@@ -53,8 +53,13 @@ class BPM:
 
 @dataclass(frozen=True)
 class Device:
-    mount: str
-    size_cap_gb: int
+    mount: str          # legacy: desktop-automounter path. Unused on the headless server
+                        # (Phase 4 mounts by label itself), kept so old configs still load.
+    size_cap_gb: float
+    label: str          # FAT32 volume label. The udev rule matches ID_FS_LABEL on this and
+                        # the sync oneshot mounts /dev/disk/by-label/<label> itself.
+    mount_point: str    # where the oneshot mounts the device (it is the automounter).
+    format: str         # device-copy codec; "mp3" for the cheap player (library stays native).
 
 
 @dataclass(frozen=True)
@@ -130,7 +135,10 @@ def from_dict(data: dict) -> Config:
         bpm=BPM(default_band=(int(band[0]), int(band[1]))),
         device=Device(
             mount=dev.get("mount", ""),
-            size_cap_gb=int(dev.get("size_cap_gb", 60)),
+            size_cap_gb=float(dev.get("size_cap_gb", 60)),
+            label=dev.get("label", "RUNPLAYER"),
+            mount_point=dev.get("mount_point", "/mnt/runplayer"),
+            format=dev.get("format", "mp3"),
         ),
         loudness=Loudness(target_lufs=float(loud.get("target_lufs", -16))),
         art=Art(

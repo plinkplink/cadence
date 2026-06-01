@@ -317,3 +317,48 @@ def expand_playlist(url: str, cfg: Config) -> list[str]:
     out = _run(cmd, timeout=300).stdout
     ids = [line.strip() for line in out.splitlines() if line.strip()]
     return [f"https://www.youtube.com/watch?v={vid}" for vid in ids]
+
+
+# --- Phase 4 device export: the one place measure-only work gets APPLIED --------
+#
+# Loudness (P2) and trim (P3) were deliberately *measured and stored*, never written to
+# the pristine native library copy. This seam is where they finally bake into the device
+# copy: ffmpeg cuts to the trim window and normalizes loudness, re-encoding to the device
+# format ("mp3" for the cheap FAT32 player). Library file is untouched; this writes a fresh
+# derived copy. Like the other seams it raises PipelineError so the caller can isolate it.
+
+
+def export_for_device(
+    src: Path,
+    dest: Path,
+    cfg: Config,
+    *,
+    trim_start_sec: float | None = None,
+    trim_end_sec: float | None = None,
+) -> None:
+    """Bake one library track into a device-ready file at `dest`.
+
+    Applies, in order: the trim window `[trim_start_sec, trim_end_sec]` (skipped when either
+    bound is None, e.g. a track that never reached enrichment) and a single-pass `loudnorm`
+    to `[loudness].target_lufs`. We re-normalize to target here rather than apply the stored
+    `loudness_lufs` as a flat gain — loudnorm's one pass measures and limits internally, so it
+    can't clip on a boost; `loudness_lufs` stays the value the dashboard displays. Output is
+    re-encoded to `[device].format` (mp3 via libmp3lame at `[download].mp3_bitrate`), carrying
+    the file's embedded tags forward so the player can show `Artist — Title`.
+    """
+    src, dest = Path(src), Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-y", "-loglevel", "error", "-i", str(src)]
+    # Trim as *output* options (after -i) so -to is an absolute timestamp on the input
+    # timeline — unambiguous and frame-accurate, which is fine since we re-encode anyway.
+    if trim_start_sec is not None and trim_end_sec is not None:
+        cmd += ["-ss", f"{trim_start_sec}", "-to", f"{trim_end_sec}"]
+    cmd += ["-map", "0:a:0", "-map_metadata", "0"]
+    cmd += ["-af", f"loudnorm=I={cfg.loudness.target_lufs}:TP=-1.5:LRA=11"]
+
+    # v1 forces mp3 — the cheap player advertises MP3 but likely not opus (§2). `[device].format`
+    # is the seam for a future opus-capable device (would stream-copy a trim-only export).
+    cmd += ["-codec:a", "libmp3lame", "-b:a", cfg.download.mp3_bitrate, "-id3v2_version", "3"]
+    cmd.append(str(dest))
+    _run(cmd, timeout=600)
