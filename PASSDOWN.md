@@ -3,6 +3,42 @@
 Operational handoff between build sessions. The frozen design lives in [Cadence.md](Cadence.md);
 this file is the running log of "done / deferred / gotchas". Newest at top.
 
+## Phase 4 — kickoff notes for fresh sessions (READ FIRST)
+
+Phases 1–3 are merged to `main` and green; Phase 4 (dashboard + playlist monitoring + udev
+device sync, §8) is the **sequential, integrates-everything** phase. Suggested sub-sequence
+across sessions: **device sync first** (it activates all the P2/P3 data and proves the export
+contract), then the **dashboard** (the capstone that surfaces it), then **playlist monitoring**
+(smallest; a timer that diffs and re-enqueues). Cross-cutting contract a new session MUST know:
+
+- **Export is where the measure-only work gets APPLIED.** Loudness gain (P2) and silence trim
+  (P3) were deliberately *measured and stored*, never written to the library copy — the library
+  stays a pristine native bitstream. The Phase 4 device-sync export is the one place that bakes
+  them in: ffmpeg applies `loudnorm` (to `loudness_lufs`→`[loudness].target_lufs`) **and** cuts
+  to `[trim_start_sec, trim_end_sec]` when set. Both are null/absent ⇒ no-op. Applying loudness
+  to a native opus means a lossy re-encode of the *device copy only* (acceptable — derived &
+  re-derivable); trim-only could stream-copy with `-ss/-to`. Decide the export codec per
+  `[download].transcode` / device compatibility (see §2 `.opus`-vs-player deferred note).
+- **Sync copies only `status='ready'` tracks**, queried from the DB by `filepath` — never
+  blind-rsync the library dir (could grab a still-downloading file). `'duplicate'`/`'error'`/
+  `'queued'`/in-flight rows are excluded automatically. Respect `[device].size_cap_gb` (rotate
+  oldest out when over cap).
+- **The FAT32-safe `Artist - Title.ext` name is produced ONLY here**, at sync time, from cleaned
+  tags — the on-disk library name stays `{youtube_id}.{ext}`. Fall back to `youtube_id` if a
+  track's tags never cleaned (`tags_cleaned=0`).
+- **The manual-trim backend already exists**: `POST /tracks/{id}/trim` (validates `0<=start<end`).
+  The Phase 4 dashboard trim UI just calls it — don't rebuild the persistence.
+- **Single enqueue path is law (§11).** The playlist monitor timer must POST to `/enqueue`
+  (or `/enqueue_playlist`), never write the DB directly. `expand_playlist` + `/enqueue_playlist`
+  already exist and are reusable for the monitor's delta-enqueue.
+- **Gate (b) for P4 needs a real FAT32 device** plugged into the box (capture its stable
+  automount path/label first). The udev rule must NOT run rsync inline (udev kills long `RUN=`);
+  tag the device → `SYSTEMD_WANTS` a oneshot service. systemd units precedent is in `deploy/`.
+- **Env/run:** `PATH="$HOME/.local/bin:$PATH"` is required (uv, ffmpeg, **and now `gh`** live
+  there). `uv run pytest` = 32 pass / 3 smoke deselected; smoke needs network + LAN Ollama.
+  `gh` (2.93.0) is installed and authed as `plinkplink` (fine-grained PAT with Contents +
+  Pull requests write) — `gh pr create` / `gh pr merge` work directly, no browser detour.
+
 ## State
 
 - **Phase 3 (editing & ingestion): COMPLETE, gates (a) + (b) green.** Three features, all
