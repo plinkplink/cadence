@@ -68,7 +68,7 @@ def _worker(db, cfg, fixture_audio) -> Worker:
         measure_loudness=pipeline.measure_loudness,
         detect_bpm=pipeline.detect_bpm,
         detect_silence=pipeline.detect_silence_trim,
-        clean_tags=lambda raw_title, cfg, channel=None: CLEAN,
+        clean_tags=lambda raw_title, cfg, channel=None, system_prompt=None: CLEAN,
         write_tags=write_tags,
         fetch_art=lambda *a, **k: FAKE_ART,
         embed_art=art.embed_art,

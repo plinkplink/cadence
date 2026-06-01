@@ -48,7 +48,7 @@ def _fake_download(fixture_audio: Path, channel: str | None = None):
     return _download
 
 
-def _fake_clean_tags(raw_title, cfg, channel=None):
+def _fake_clean_tags(raw_title, cfg, channel=None, system_prompt=None):
     return CLEAN
 
 
@@ -122,7 +122,7 @@ def test_enrichment_is_idempotent(db, cfg, fixture_audio):
 # ---- fault isolation: a failing processor doesn't block the others ----------
 
 def test_enrichment_fault_isolation(db, cfg, fixture_audio):
-    def _boom(raw_title, cfg, channel=None):
+    def _boom(raw_title, cfg, channel=None, system_prompt=None):
         raise LLMError("ollama unreachable")
 
     worker = _worker(db, cfg, fixture_audio, clean_tags_fn=_boom)
@@ -142,7 +142,7 @@ def test_enrichment_fault_isolation(db, cfg, fixture_audio):
     assert worker.process_one() is False
 
 
-def _unfixable(raw_title, cfg, channel=None):
+def _unfixable(raw_title, cfg, channel=None, system_prompt=None):
     raise TagValidationError("model returned null artist after 3 attempts")
 
 

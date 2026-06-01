@@ -3,6 +3,54 @@
 Operational handoff between build sessions. The frozen design lives in [Cadence.md](Cadence.md);
 this file is the running log of "done / deferred / gotchas". Newest at top.
 
+## Phase 4 — DASHBOARD: COMPLETE, gate (a) green (this session)
+
+The capstone web UI landed (branch `phase4-dashboard`). FastAPI now serves a dark-themed,
+single-page dashboard from `GET /` (`src/cadence/static/{index.html,app.js,style.css}`,
+vanilla JS over a JSON API — no Jinja2, no build step). Full suite **69 pass / 3 smoke
+deselected** (was 52). Cross-cutting notes for the next session:
+
+- **All dashboard reads are a NEW `/api/*` surface; the ViolentMonkey contract is untouched.**
+  `/enqueue`, `/enqueue_playlist`, `/tracks/{id}/trim`, `/health` stay at their old paths.
+  New: `/api/stats/queue-summary`, `/api/tracks` (filter by `status`/`bpm_min`/`bpm_max`/`q`,
+  whitelisted `order`), `/api/tracks/{id}`, `/api/playlist/preview`, `/api/playlists`
+  (GET/POST/DELETE), `/api/settings/librarian-prompt` (GET/PUT), `/api/sync-now`. All sync
+  `def`, read-only on `tracks` except the existing trim write — **§11 enqueue/worker
+  invariants intact** (the dashboard never inserts a track row or writes a status).
+- **Two additive tables** (`db.SCHEMA`, `CREATE TABLE IF NOT EXISTS`, frozen §6 `tracks`
+  untouched): `settings` (k/v store; `get_setting`/`set_setting` in `db.py`) holding the
+  editable librarian prompt under key `librarian_system_prompt`; and `saved_playlists`
+  (BPM-band playlists, membership frozen as a JSON `youtube_ids` array). **`saved_playlists`
+  is deliberately NOT the §6 `playlists` table** — that one is reserved for the (still-unbuilt)
+  YouTube-playlist *monitoring* source of truth; overloading it would collide semantically.
+- **The BPM-band playlist is written as an `.m3u` ON THE DEVICE at sync time** (user decision).
+  `sync.sync_to_device` now, after the mp3 reconcile, writes one `<name>.m3u` per enabled
+  saved playlist (`#EXTM3U` + `#EXTINF` + the device basename from the same `_resolve_names`
+  map) and reconciles stale `.m3u`s off, exactly like the mp3s. It references only members
+  actually on the device. **`select_tracks` now keeps saved-playlist members FIRST** (before
+  the newest-first cap fill) so a band's tracks aren't rotated out from under its M3U — a
+  documented change to the sync selection order. ⚠️ **Gate (b) for the M3U is NOT done:** it's
+  unverified whether the cheap player honors an M3U on FAT32 (same open question as mp3 `.LIB`
+  indexing — see the device-sync "Deferred verification" note below). Confirm on hardware.
+- **Librarian prompt is editable & future-only.** `librarian.clean_tags` took a new
+  `system_prompt=None` param (defaults to the in-code `_SYSTEM`); the **worker** loads the
+  saved override from `settings` each cleanup (`Worker._librarian_prompt()`) and threads it
+  through. Edits affect only tracks cleaned *after* the change (already-cleaned tracks have
+  `tags_cleaned=1` and never re-run — no re-clean affordance in v1, by decision). **All four
+  test files with a `clean_tags` fake had their signature widened** to accept `system_prompt`.
+- **"Sync now" needs a sudoers drop-in.** The dashboard runs as `plink` (`cadence.service`);
+  the sync oneshot mounts as root. `POST /api/sync-now` shells `sudo systemctl start --no-block
+  cadence-sync.service` (non-blocking — a bake takes minutes). **Install
+  `deploy/cadence-sudoers` → `/etc/sudoers.d/cadence` (chmod 0440, `visudo -c`)** or the button
+  502s; device sync still auto-fires on plug-in via udev regardless. `systemctl` is
+  `/usr/bin/systemctl` on this box (the sudoers match is path-exact).
+- **Static files ARE packaged** (`uv build --wheel` includes `cadence/static/*` — hatchling
+  bundles non-`.py` package files by default; no `pyproject` change needed). The service runs
+  `uv run cadence` with `WorkingDirectory=/home/plink/Cadence`, so a `sudo systemctl restart
+  cadence` after merge picks up the new code AND runs the additive DB migration on `init()`.
+- **Remaining Phase 4:** only **playlist monitoring** (the timer diffing enabled playlists vs
+  archive, re-enqueuing the delta via `/enqueue_playlist`) — a separate, smaller follow-up.
+
 ## Phase 4 — kickoff notes for fresh sessions (READ FIRST)
 
 Phases 1–3 **and Phase 4 device sync** are merged to `main` and green (device sync verified on

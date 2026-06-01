@@ -219,3 +219,78 @@ def test_sync_disambiguates_name_collision(db, cfg, tmp_path):
     assert len(names) == 2                       # both tracks landed, neither overwrote the other
     assert "X - Y.mp3" in names                  # one keeps the plain name
     assert any(n.startswith("X - Y [") for n in names)  # the colliding one gets an id suffix
+
+
+# ---- BPM-band playlist .m3u: write / reconcile / member priority -------------
+
+
+import json  # noqa: E402  (kept beside the M3U tests it serves)
+
+
+def _save_playlist(db: Database, *, name: str, youtube_ids: list[str], enabled: int = 1) -> int:
+    conn = db.conn()
+    cur = conn.execute(
+        "INSERT INTO saved_playlists (name, bpm_min, bpm_max, target_min, youtube_ids, enabled, "
+        "created_at) VALUES (?, 165, 175, 40, ?, ?, '2026-01-01')",
+        (name, json.dumps(youtube_ids), enabled),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def test_sync_writes_m3u_referencing_present_members(db, cfg, tmp_path):
+    _insert_ready(db, youtube_id="trackaaaaaa", filepath=_stub_library_file(tmp_path, "a.opus"),
+                  created_at="2026-01-01", artist="Daft Punk", title="Aerodynamic")
+    _save_playlist(db, name="Long Run", youtube_ids=["trackaaaaaa"])
+
+    dest = tmp_path / "device"
+    r = sync.sync_to_device(db, _device_cfg(cfg, size_cap_gb=60), dest, export=_fake_export([]))
+    assert r.m3u_written == ["Long Run.m3u"]
+    body = (dest / "Long Run.m3u").read_text()
+    assert body.startswith("#EXTM3U")
+    assert "Daft Punk - Aerodynamic" in body                  # EXTINF label
+    assert "Daft Punk - Aerodynamic.mp3" in body              # references the device filename
+
+
+def test_m3u_omits_members_not_on_device(db, cfg, tmp_path):
+    # Member exists in the playlist snapshot but isn't a ready track on the device → skipped,
+    # never a dangling reference.
+    _insert_ready(db, youtube_id="presentaaaa", filepath=_stub_library_file(tmp_path, "p.opus"),
+                  created_at="2026-01-01", artist="A", title="B")
+    _save_playlist(db, name="Mix", youtube_ids=["presentaaaa", "absentxxxxx"])
+
+    dest = tmp_path / "device"
+    sync.sync_to_device(db, _device_cfg(cfg, size_cap_gb=60), dest, export=_fake_export([]))
+    body = (dest / "Mix.m3u").read_text()
+    assert "A - B.mp3" in body
+    assert "absentxxxxx" not in body
+
+
+def test_sync_reconciles_away_stale_m3u(db, cfg, tmp_path):
+    _insert_ready(db, youtube_id="songaaaaaaa", filepath=_stub_library_file(tmp_path, "s.opus"),
+                  created_at="2026-01-01", artist="A", title="B")
+    pid = _save_playlist(db, name="Gone", youtube_ids=["songaaaaaaa"])
+    dest = tmp_path / "device"
+    cap = _device_cfg(cfg, size_cap_gb=60)
+    sync.sync_to_device(db, cap, dest, export=_fake_export([]))
+    assert (dest / "Gone.m3u").exists()
+
+    db.conn().execute("DELETE FROM saved_playlists WHERE id=?", (pid,))
+    db.conn().commit()
+    r = sync.sync_to_device(db, cap, dest, export=_fake_export([]))
+    assert r.m3u_deleted == ["Gone.m3u"]
+    assert not (dest / "Gone.m3u").exists()
+
+
+def test_playlist_members_kept_first_under_tight_cap(db, cfg, tmp_path):
+    # Two 100s tracks @256k ≈ 3.2 MB each; a 5 MB cap fits only one. The OLDER track is a
+    # playlist member, so it must be kept over the newer non-member (priority beats recency).
+    _insert_ready(db, youtube_id="memberaaaaa", filepath=_stub_library_file(tmp_path, "m.opus"),
+                  created_at="2026-01-01", duration_sec=100.0, trim_start_sec=0.0, trim_end_sec=100.0)
+    _insert_ready(db, youtube_id="newerbbbbbb", filepath=_stub_library_file(tmp_path, "n.opus"),
+                  created_at="2026-03-01", duration_sec=100.0, trim_start_sec=0.0, trim_end_sec=100.0)
+    _save_playlist(db, name="Pri", youtube_ids=["memberaaaaa"])
+
+    keep, dropped = sync.select_tracks(db, _device_cfg(cfg, size_cap_gb=0.005))
+    assert [k["youtube_id"] for k in keep] == ["memberaaaaa"]
+    assert [d["youtube_id"] for d in dropped] == ["newerbbbbbb"]

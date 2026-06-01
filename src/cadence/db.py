@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 # §6 — FROZEN SPINE. Do not reshape; later phases only populate nullable columns.
@@ -53,6 +54,29 @@ CREATE TABLE IF NOT EXISTS playlists (
     enabled             INTEGER NOT NULL DEFAULT 1,
     last_checked_at     TEXT
 );
+
+-- Phase 4 dashboard, additive (the §6 `tracks` spine is untouched). A general key/value store
+-- for UI-editable knobs (currently the librarian system prompt) — all state stays in SQLite (§11).
+CREATE TABLE IF NOT EXISTS settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- Phase 4 dashboard, additive. BPM-band playlists the user builds in the dashboard; each is
+-- written as an `.m3u` onto the device at sync time. Membership is frozen as a JSON array of
+-- youtube_ids (the snapshot the user approved in the preview) — no join table. Distinct from
+-- `playlists` above, which is the (future) YouTube-playlist *monitoring* source of truth.
+CREATE TABLE IF NOT EXISTS saved_playlists (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    bpm_min     REAL NOT NULL,
+    bpm_max     REAL NOT NULL,
+    target_min  REAL NOT NULL,
+    youtube_ids TEXT NOT NULL,                 -- JSON array of member youtube_ids
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL
+);
 """
 
 
@@ -94,3 +118,19 @@ class Database:
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(tracks)")}
         if "channel" not in cols:
             conn.execute("ALTER TABLE tracks ADD COLUMN channel TEXT")
+
+
+def get_setting(conn: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
+    """Read a `settings` value, returning `default` when the key is absent."""
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row is not None else default
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    """Upsert a `settings` value (committed)."""
+    conn.execute(
+        "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        (key, value, datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()

@@ -20,6 +20,7 @@ contends with the worker's writes; WAL lets the two coexist.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import unicodedata
@@ -30,12 +31,14 @@ from . import pipeline
 from .config import Config, load_config
 from .db import Database
 from .pipeline import PipelineError
+from .playlist import played_seconds
 
 log = logging.getLogger("cadence.sync")
 
 # FAT32/VFAT forbids these in names; also strip control chars and trailing dots/spaces.
 _FAT32_FORBIDDEN = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _DEVICE_EXT = ".mp3"  # v1 device format (§2 / [device].format); see pipeline.export_for_device
+_M3U_EXT = ".m3u"     # BPM-band playlists land here, alongside the mp3s at the device root
 
 
 @dataclass
@@ -45,12 +48,15 @@ class SyncResult:
     deleted: list[str] = field(default_factory=list)     # removed from device (rotated/demoted)
     dropped_over_cap: list[str] = field(default_factory=list)  # ready but didn't fit under cap
     errors: list[str] = field(default_factory=list)      # per-track export failures (isolated)
+    m3u_written: list[str] = field(default_factory=list)   # BPM-band playlist files written
+    m3u_deleted: list[str] = field(default_factory=list)   # stale playlist files removed
 
     def summary(self) -> str:
         return (
             f"copied={len(self.copied)} skipped={len(self.skipped)} "
             f"deleted={len(self.deleted)} dropped_over_cap={len(self.dropped_over_cap)} "
-            f"errors={len(self.errors)}"
+            f"errors={len(self.errors)} m3u_written={len(self.m3u_written)} "
+            f"m3u_deleted={len(self.m3u_deleted)}"
         )
 
 
@@ -104,12 +110,14 @@ def _est_bytes(track: dict, cfg: Config) -> int:
 
 
 def select_tracks(db: Database, cfg: Config) -> tuple[list[dict], list[dict]]:
-    """Return `(keep, dropped)` ready tracks, newest first, greedily filling the size cap.
+    """Return `(keep, dropped)` ready tracks, greedily filling the size cap.
 
     Only `status='ready'` is eligible — `duplicate`/`error`/`queued`/in-flight rows are
-    excluded by the query, so a still-downloading file can never be picked up. When the ready
-    set exceeds `[device].size_cap_gb`, the *oldest* tracks are rotated out (we keep newest by
-    `created_at`); sizes are estimated from duration so we never have to encode-then-discard.
+    excluded by the query, so a still-downloading file can never be picked up. Members of any
+    enabled BPM-band playlist are kept *first* (so a band's `.m3u` never references a file the
+    cap rotated out from under it), then the remaining cap is filled newest-first. When the set
+    exceeds `[device].size_cap_gb`, the *oldest* non-member tracks rotate out; sizes are
+    estimated from duration so we never have to encode-then-discard.
     """
     rows = db.conn().execute(
         "SELECT id, youtube_id, filepath, artist, title, tags_cleaned, duration_sec, "
@@ -118,12 +126,18 @@ def select_tracks(db: Database, cfg: Config) -> tuple[list[dict], list[dict]]:
         "ORDER BY created_at DESC, id DESC"
     ).fetchall()
 
+    members = playlist_member_ids(db)
+    # Playlist members first (still newest-first within the priority group), then everything else.
+    ordered = sorted(
+        (dict(r) for r in rows),
+        key=lambda t: 0 if t["youtube_id"] in members else 1,
+    )  # stable sort preserves the query's newest-first order within each group
+
     cap_bytes = int(cfg.device.size_cap_gb * 1_000_000_000)
     keep: list[dict] = []
     dropped: list[dict] = []
     used = 0
-    for row in rows:
-        track = dict(row)
+    for track in ordered:
         size = _est_bytes(track, cfg)
         if used + size <= cap_bytes:
             keep.append(track)
@@ -131,6 +145,17 @@ def select_tracks(db: Database, cfg: Config) -> tuple[list[dict], list[dict]]:
         else:
             dropped.append(track)
     return keep, dropped
+
+
+def playlist_member_ids(db: Database) -> set[str]:
+    """Union of youtube_ids across all *enabled* saved BPM-band playlists."""
+    members: set[str] = set()
+    for row in db.conn().execute("SELECT youtube_ids FROM saved_playlists WHERE enabled = 1"):
+        try:
+            members.update(json.loads(row["youtube_ids"]))
+        except (json.JSONDecodeError, TypeError):
+            continue  # a malformed membership row shouldn't sink the sync
+    return members
 
 
 def _resolve_names(keep: list[dict]) -> dict[str, dict]:
@@ -201,8 +226,89 @@ def sync_to_device(db: Database, cfg: Config, dest_dir: Path, *, export=pipeline
             result.errors.append(f"{track['youtube_id']}: {e}")
             log.warning("export failed for %s: %s", track["youtube_id"], e)
 
+    # Write/reconcile the BPM-band playlist `.m3u` files from the kept set's device names.
+    _reconcile_playlists(db, dest_dir, desired, result)
+
     log.info("device sync complete: %s", result.summary())
     return result
+
+
+# ---- BPM-band playlist `.m3u` files (written from the kept set's device names) --
+
+
+def _reconcile_playlists(db: Database, dest_dir: Path, desired: dict[str, dict], result: SyncResult) -> None:
+    """Make `dest_dir` hold one `.m3u` per enabled saved playlist; remove stale ones.
+
+    Each playlist's frozen member youtube_ids are mapped to the device filenames just resolved
+    for this sync (`desired`), so an `.m3u` only ever references files actually on the device —
+    a member rotated out by the cap, demoted, or deleted is simply omitted. Like the mp3s this
+    is a reconcile: playlist files no longer backed by an enabled row are deleted.
+    """
+    by_youtube_id = {track["youtube_id"]: name for name, track in desired.items()}
+
+    rows = db.conn().execute(
+        "SELECT id, name, youtube_ids FROM saved_playlists WHERE enabled = 1 ORDER BY id"
+    ).fetchall()
+
+    wanted: dict[str, str] = {}  # m3u filename -> file contents
+    used_names: set[str] = set()
+    for row in rows:
+        try:
+            member_ids = json.loads(row["youtube_ids"])
+        except (json.JSONDecodeError, TypeError):
+            continue
+        fname = _m3u_name(row["name"], row["id"], used_names)
+        used_names.add(fname)
+        wanted[fname] = _m3u_body(member_ids, desired, by_youtube_id)
+
+    existing = {p.name for p in dest_dir.glob(f"*{_M3U_EXT}")}
+    for name in existing - set(wanted):
+        try:
+            (dest_dir / name).unlink()
+            result.m3u_deleted.append(name)
+        except OSError as e:
+            result.errors.append(f"delete playlist {name}: {e}")
+            log.warning("could not delete playlist %s from device: %s", name, e)
+
+    for fname, body in wanted.items():
+        try:
+            (dest_dir / fname).write_text(body, encoding="utf-8")
+            result.m3u_written.append(fname)
+            log.info("wrote playlist %s", fname)
+        except OSError as e:
+            result.errors.append(f"write playlist {fname}: {e}")
+            log.warning("could not write playlist %s: %s", fname, e)
+
+
+def _m3u_name(name: str, playlist_id: int, used: set[str]) -> str:
+    """A FAT32-safe `.m3u` filename for a playlist, disambiguated by id on a name collision."""
+    base = _sanitize(name or f"playlist-{playlist_id}")
+    fname = base + _M3U_EXT
+    if fname in used:
+        fname = f"{base} [{playlist_id}]{_M3U_EXT}"
+    return fname
+
+
+def _m3u_body(member_ids: list, desired: dict[str, dict], by_youtube_id: dict[str, str]) -> str:
+    """Render an Extended-M3U listing the members present on the device, in saved order."""
+    lines = ["#EXTM3U"]
+    for yid in member_ids:
+        fname = by_youtube_id.get(yid)
+        if fname is None:
+            continue  # member not on the device this sync (rotated/demoted/deleted) — skip
+        track = desired[fname]
+        secs = int(round(played_seconds(track)))
+        label = _track_label(track)
+        lines.append(f"#EXTINF:{secs},{label}")
+        lines.append(fname)
+    return "\n".join(lines) + "\n"
+
+
+def _track_label(track: dict) -> str:
+    """`Artist - Title` for the EXTINF line, falling back to the youtube_id when tags are absent."""
+    if track.get("artist") and track.get("title"):
+        return f"{track['artist']} - {track['title']}"
+    return str(track["youtube_id"])
 
 
 # ---- the self-contained systemd-oneshot entry point ----------------------------

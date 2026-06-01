@@ -73,11 +73,17 @@ def clean_tags(
     chat: ChatFn | None = None,
     retries: int = 2,
     channel: str | None = None,
+    system_prompt: str | None = None,
 ) -> TagSet:
-    """raw_title (+ optional channel hint) -> validated TagSet via the LLM, retrying on failure."""
+    """raw_title (+ optional channel hint) -> validated TagSet via the LLM, retrying on failure.
+
+    `system_prompt` overrides the built-in `_SYSTEM` librarian instructions (the dashboard lets
+    the user edit it; the worker loads the edited value from `settings` and passes it through).
+    `None` falls back to `_SYSTEM`, so a fresh install / unmodified prompt behaves as before.
+    """
     chat = chat or _ollama_chat
     messages = [
-        {"role": "system", "content": _SYSTEM},
+        {"role": "system", "content": system_prompt or _SYSTEM},
         {"role": "user", "content": _user_prompt(raw_title, channel)},
     ]
 
