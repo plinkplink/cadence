@@ -5,11 +5,12 @@ this file is the running log of "done / deferred / gotchas". Newest at top.
 
 ## Phase 4 — kickoff notes for fresh sessions (READ FIRST)
 
-Phases 1–3 are merged to `main` and green; Phase 4 (dashboard + playlist monitoring + udev
-device sync, §8) is the **sequential, integrates-everything** phase. Suggested sub-sequence
-across sessions: **device sync first** (it activates all the P2/P3 data and proves the export
-contract), then the **dashboard** (the capstone that surfaces it), then **playlist monitoring**
-(smallest; a timer that diffs and re-enqueues). Cross-cutting contract a new session MUST know:
+Phases 1–3 **and Phase 4 device sync** are merged to `main` and green (device sync verified on
+real hardware — see below). **Remaining Phase 4:** the **dashboard** (the capstone that surfaces
+queue/library/BPM-band/manual-trim + a "Sync now" button) then **playlist monitoring** (smallest;
+a timer that diffs each enabled playlist vs the archive and re-enqueues the delta). The dashboard
+build is intended for a **fresh session** (keep context clear). Cross-cutting contract a new
+session MUST know:
 
 - **Export is where the measure-only work gets APPLIED.** Loudness gain (P2) and silence trim
   (P3) were deliberately *measured and stored*, never written to the library copy — the library
@@ -34,10 +35,53 @@ contract), then the **dashboard** (the capstone that surfaces it), then **playli
 - **Gate (b) for P4 needs a real FAT32 device** plugged into the box (capture its stable
   automount path/label first). The udev rule must NOT run rsync inline (udev kills long `RUN=`);
   tag the device → `SYSTEMD_WANTS` a oneshot service. systemd units precedent is in `deploy/`.
-- **Env/run:** `PATH="$HOME/.local/bin:$PATH"` is required (uv, ffmpeg, **and now `gh`** live
-  there). `uv run pytest` = 32 pass / 3 smoke deselected; smoke needs network + LAN Ollama.
+- **Tag cleanup now never loops on un-taggable tracks.** A deterministic LLM failure raises
+  `librarian.TagValidationError` → the worker gives up with **fallback tags** (artist = the
+  YouTube **channel**, title = raw_title), sets `tags_cleaned=1`, and the track leaves the
+  enrich queue. Only *transient* `LLMError` (transport) is retried. The channel is captured at
+  download into a new `channel` column and also fed to the librarian as an artist hint.
+- **Helper + sync both run under systemd now** (`cadence.service`, `cadence-sync.service`
+  installed). After any code change: `sudo systemctl restart cadence` (NOT a hand-launched
+  `uv run cadence` — that traps you on stale in-memory code; cost us a debugging detour).
+- **Env/run:** `PATH="$HOME/.local/bin:$PATH"` is required (uv, ffmpeg, **and `gh`** live
+  there). `uv run pytest` = **52 pass / 3 smoke deselected**; smoke needs network + LAN Ollama.
   `gh` (2.93.0) is installed and authed as `plinkplink` (fine-grained PAT with Contents +
   Pull requests write) — `gh pr create` / `gh pr merge` work directly, no browser detour.
+  Full command reference lives in [CHEATSHEET.md](CHEATSHEET.md).
+
+## Phase 2 robustness follow-ups (landed this session, after device sync)
+
+Two fixes surfaced during Phase 4 live testing, both merged to `main` (PRs #7, #8), suite green.
+
+### Tag-cleanup give-up (PR #7) — was pegging the GPU
+A track whose title can't yield a valid artist (e.g. a bare title `CERTAINTY`) failed `TagSet`
+validation every enrichment pass. The worker left `tags_cleaned=0`, so the enrichable query
+re-selected it every ~5s and fired 3 more 30B-model generations **forever** (GPU pegged), and as
+the lowest-id enrichable row it **starved every later track**.
+- Fix: `librarian.TagValidationError` (new, `LLMError` subclass) marks a *deterministic* failure
+  (model answered but couldn't produce valid tags after all retries) vs a *transient* transport
+  `LLMError`. On `TagValidationError` the worker writes fallback tags + `tags_cleaned=1` (the
+  give-up doubles as the done-flag, so it drops out of the queue — also dissolves the starvation).
+  Transient `LLMError` is still retried on a later pass.
+- **Gotcha that caused this:** the live helper was a *hand-launched* `uv run cadence` started
+  ~26 min before the Phase 3 trim code merged, so it ran stale in-memory code (trim never fired,
+  `trim_start_sec` NULL on real tracks). Restart-after-code-change is now enforced via systemd.
+
+### Channel as artist hint + fallback (PR #8) — kill the "Unknown Artist" clump
+Instead of `artist="Unknown Artist"` (which clumps every un-taggable track under one heading on
+the by-artist-browsing player), use the uploading **channel/uploader**.
+- Captured at download in `pipeline._read_info` (renamed from `_read_title`) from the info.json
+  *before* it's deleted; `_pick_channel` prefers `channel` then `uploader`; `_strip_topic` drops
+  the ` - Topic` suffix YouTube auto-generates for Music artist channels.
+- Persisted in a **new nullable `channel` column**. The §6 spine is frozen, so existing DBs are
+  brought forward by a guarded idempotent `ALTER TABLE ... ADD COLUMN` in `Database._migrate()`
+  (runs automatically in `init()` on restart) — strictly additive, no reshape.
+- Used **twice**: fed to the librarian as an artist *hint* (resolves many bare/`- Topic` titles
+  to a real artist, so the give-up path fires less), and as the *fallback* artist when it still
+  gives up. `tags_cleaned`-gated naming/dedup/art are unchanged.
+- **Scope:** new tracks only — pre-existing rows' info.json is gone and `--download-archive`
+  blocks a re-fetch, so their `channel` stays NULL (the existing `CERTAINTY` row keeps
+  `Unknown Artist`).
 
 ## Phase 4 — device sync: COMPLETE, gates (a) + (b) GREEN
 
@@ -255,22 +299,22 @@ the player's job.
       installed; no apt on this box, find a static build like ffmpeg). rapidfuzz near-match
       on the key is a lighter middle option (new dep). Store the Chromaprint in `fingerprint`
       alongside/instead of the tag key when built.
-- [ ] **Album art on non-music / tag-cleanup-failed tracks.** Art is gated on `tags_cleaned`
-      (the §8 mini-DAG), so a track whose librarian pass never validates (e.g. a non-music
-      clip → null artist) never gets even the always-available YouTube thumbnail, and stays
-      mildly re-claimed every poll interval (loudness/bpm done, tags/art/dedup all skip →
-      no-progress → throttled to 5s, same as a stuck Ollama). If non-music ingestion ever
-      matters, consider an un-gated thumbnail-only path.
+- [x] **RESOLVED (PRs #7/#8): tag-cleanup-failed tracks.** A deterministic failure now gives up
+      with fallback tags (channel as artist) + `tags_cleaned=1`, so the track *does* get its
+      thumbnail/cover via the normal art path and no longer re-claims every poll (the GPU-pegging
+      loop). The remaining true edge — a clip the LLM partially tags but `tags_cleaned` never
+      flips on a *transient* error — is just normal retry, not a stuck loop.
 - [ ] **Install a JS runtime for yt-dlp (hardening).** yt-dlp warns:
       *"No supported JavaScript runtime could be found … extraction without a JS runtime has
       been deprecated, and some formats may be missing."* It works today, but some videos may
       fail or serve degraded formats without one. Fix (no sudo, lands in `~/.deno`):
       `curl -fsSL https://deno.land/install.sh | sh`. Then re-test a download.
-- [ ] **`.opus` vs. the current player.** Native-keep default produces `.opus` (best quality,
-      smallest). The current cheap player advertises MP3/WMA/WAV/FLAC/APE — likely **no opus**.
-      Options when it matters: flip `[download].transcode = "mp3"` in `config.toml` and
-      reprocess (schema's `audio_format` already accounts for it), or rely on the planned
-      Shokz-style upgrade. This is spec §2 behavior, just flagged concretely here.
+- [x] **MOSTLY RESOLVED (PR #6): `.opus` vs. the current player.** Device sync now transcodes the
+      **device copy** to mp3 at export (`[device].format = "mp3"`), so the player gets mp3
+      regardless of the native library format — the library stays `.opus` (pristine, smallest).
+      Still open only as a *player-indexing* question (see device-sync "Deferred verification"):
+      confirm the player actually lists/plays a dropped mp3, or whether its `.LIB` index needs a
+      rescan/power-cycle.
 
 ## Gotchas learned this session (Phase 3)
 
