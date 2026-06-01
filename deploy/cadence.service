@@ -12,6 +12,11 @@ Wants=network-online.target
 Type=simple
 User=plink
 WorkingDirectory=/home/plink/Cadence
+# The worker shells out to ffmpeg/ffprobe (loudness, BPM, silence-trim) and yt-dlp, which
+# live in ~/.local/bin alongside uv. systemd gives a minimal PATH, so set it explicitly or
+# those subprocesses fail with "binary not found: ffmpeg".
+Environment=HOME=/home/plink
+Environment=PATH=/home/plink/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # uv runs the pinned, locked environment; `cadence` is the [project.scripts] entry point.
 ExecStart=/home/plink/.local/bin/uv run cadence
 Restart=on-failure

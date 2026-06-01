@@ -39,6 +39,98 @@ contract), then the **dashboard** (the capstone that surfaces it), then **playli
   `gh` (2.93.0) is installed and authed as `plinkplink` (fine-grained PAT with Contents +
   Pull requests write) — `gh pr create` / `gh pr merge` work directly, no browser detour.
 
+## Phase 4 — device sync: COMPLETE, gates (a) + (b) GREEN
+
+First Phase 4 feature landed: the export+sync keystone, where all the measure-only work
+finally gets applied. Gate (a) deterministic; gate (b) verified on the real RUNPLAYER device
+this session (see below).
+
+- **The bake** ([pipeline.py](src/cadence/pipeline.py) `export_for_device`): ffmpeg cuts to
+  `[trim_start_sec, trim_end_sec]` (skipped if either is NULL) and runs single-pass
+  `loudnorm=I=target_lufs`, re-encoding to **mp3** (libmp3lame @ `[download].mp3_bitrate`),
+  carrying embedded tags forward (`-map_metadata 0`). Writes a fresh derived copy; the native
+  library file is untouched. This is the ONE place P2 loudness + P3 trim get applied.
+- **The orchestration** ([sync.py](src/cadence/sync.py)):
+  - `fat32_safe_name` — `Artist - Title.mp3` from cleaned tags, NFKD→ascii + strips
+    FAT32-illegal `<>:"/\|?*`/control chars, caps length; falls back to `{youtube_id}.mp3`
+    when `tags_cleaned=0` or artist/title missing. Name collisions get a ` [youtube_id]` suffix.
+  - `select_tracks` — `status='ready'` only (dupes/errors/in-flight excluded by the query),
+    newest-first by `created_at`, greedily filling `size_cap_gb`; oldest rotate out. Sizes are
+    **estimated** from played-duration × bitrate so we never encode-then-discard.
+  - `sync_to_device(db, cfg, dest_dir, *, export=...)` — **reconciles** an already-mounted dir
+    to the kept set: export missing, skip present (idempotent — no re-bake on replug), delete
+    device `*.mp3` no longer kept (rotated/demoted/deleted). Per-track export failure is
+    isolated. The `export` seam is injected so the gate runs the real bake on a fixture but
+    the reconcile/cap/delete logic uses a fast fake. **DB is read-only here** (schema frozen,
+    no "synced" column) → no contention with the worker; WAL covers the two readers.
+  - `main()` (`cadence-sync` / `python -m cadence.sync`) — the self-contained oneshot:
+    `mount -t vfat /dev/disk/by-label/<label> <mount_point>` → `sync_to_device` → `sync` +
+    `umount` in a `finally`. No udisks, no automounter.
+- **Deploy artifacts** ([deploy/99-cadence-runplayer.rules](deploy/99-cadence-runplayer.rules),
+  [deploy/cadence-sync.service](deploy/cadence-sync.service)): udev matches
+  `ENV{ID_FS_LABEL}=="RUNPLAYER"` and only `TAG+="systemd"` / `SYSTEMD_WANTS` the oneshot
+  (never inline rsync — udev kills long `RUN=`). The service runs as **root** (to mount), via
+  `.venv/bin/python -m cadence.sync` (NOT `uv run`, so a root start never touches plink's
+  uv-managed `.venv` perms and needs no console-script regen), with `~/.local/bin` on PATH so
+  ffmpeg resolves.
+- **Gate (a): GREEN.** New [tests/test_sync.py](tests/test_sync.py) (11 tests): real ffmpeg
+  bake of the fixture (asserts trim window shortens duration + transcode to mp3), FAT32 naming
+  incl. accent-fold + id fallback + collision suffix, size-cap rotation, ready-only selection,
+  idempotency, reconcile-delete, stray-non-mp3 left alone. Full suite **43 passed / 3 smoke
+  deselected** (`uv run pytest`).
+
+### Gate (b): GREEN — verified on real hardware this session
+Device: `/dev/sdc1`, `LABEL=RUNPLAYER`, `TYPE=vfat`. Both deploy units installed
+(`/etc/udev/rules.d/99-cadence-runplayer.rules`, `/etc/systemd/system/cadence-sync.service`).
+- `sudo systemctl start cadence-sync` → mount → `exported lk2f_Ioj_N4 -> Cubicolor - Summer &
+  Smoke.mp3` (copied=1) → clean unmount, in ~10s wall (13.5s CPU / 138M peak for one
+  loudnorm+lame encode). File landed: 7.18 MB real mp3.
+- The player's own index files (`MUSIC.LIB`/`M3U.LIB`/`AUDIBLE.LIB`/…) were **left untouched**
+  — reconcile governs only `*.mp3`. Confirmed on hardware.
+- A second run via `sudo udevadm trigger --action=add /dev/sdc1` → **copied=0 skipped=1**:
+  idempotency + the udev→systemd handoff both proven live.
+
+### ⚠️ Deferred verification — does the cheap player actually *index* a dropped mp3?
+The player keeps its own DB in those `*.LIB` files (`MUSIC.LIB`, `M3U.LIB`). Many cheap
+players only show/play files present in that index and rebuild it on their own (power-cycle,
+or a menu "refresh/rescan"), so an mp3 copied into the FAT root may not appear until the
+player re-scans. **Not yet confirmed by actually playing it on the device.** If it doesn't
+show up: power-cycle the player / look for a rescan option; worst case the player needs its
+`.LIB` index regenerated (device-specific, likely undocumented) — revisit only if it bites.
+The sync contract (right bytes, right name, on the device) is done; player-side indexing is
+the player's job.
+
+### Decisions locked this session (device sync)
+- **Identify the device by FS label, never vendor/product/serial** (cheap players reuse those)
+  — user correction. Relabel to `RUNPLAYER`; udev matches `ID_FS_LABEL`.
+- **The oneshot is self-contained: it mounts/syncs/unmounts itself** (no udisks/automounter —
+  headless server) — user correction. Dropped the old `/media/<user>/<label>` `[device].mount`
+  assumption; it's kept in config only for back-compat (unused).
+- **Device copy is forced mp3** (user decision) — library stays native, device gets mp3 for the
+  cheap player. `[device].format` is the seam for a future opus-capable device.
+- **Loudness applied as single-pass `loudnorm=I=target`, NOT a flat gain from stored
+  `loudness_lufs`.** loudnorm's one pass measures+limits internally so it can't clip on a boost;
+  `loudness_lufs` stays the dashboard's displayed measurement. (Flag if you'd rather bake the
+  exact stored→target gain — would need the other 3 measured params for true linear mode, which
+  we don't store.)
+- **Sync is reconcile, not append, and idempotent by filename** (present ⇒ already baked, skip).
+  Tradeoff: a *post-sync* manual trim/tag edit won't re-bake until the old file is removed
+  (delete it on the device, or a future "force re-sync" flag). Accepted for v1.
+- **New `[device]` keys** `label`/`mount_point`/`format`, all defaulted (additive pattern). Also
+  **`size_cap_gb` is now a float** (was int) so fractional caps are expressible (and testable).
+
+### Gotchas learned this session (device sync)
+- **Trim is applied as *output* options** (`-ss`/`-to` after `-i`) so `-to` is an absolute
+  input-timeline timestamp — unambiguous and accurate (we re-encode anyway, so no seek-speed
+  tradeoff). `-ss` before `-i` would make `-to` relative/ambiguous across ffmpeg versions.
+- **`-map 0:a:0`** picks only the first audio stream — avoids libmp3lame choking on an attached
+  cover-art "video" stream that opus/m4a containers carry. (Cover art is therefore NOT carried
+  to the mp3 in v1; the cheap player likely doesn't show it anyway.)
+- **Size is estimated, never measured** (played-duration × bitrate / 8) so selection never has
+  to encode-then-discard to learn a file's size. Good enough for cap budgeting.
+- **udev → systemd handoff** uses `TAG+="systemd"` + `ENV{SYSTEMD_WANTS}=` — the `by-label`
+  symlink is itself created by udev, so it's present by the time the oneshot mounts.
+
 ## State
 
 - **Phase 3 (editing & ingestion): COMPLETE, gates (a) + (b) green.** Three features, all

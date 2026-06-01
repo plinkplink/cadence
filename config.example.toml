@@ -27,8 +27,15 @@ gateway_token = ""          # optional; only if you front Ollama with an auth pr
 default_band = [165, 175]  # running cadence target (Phase 2)
 
 [device]
-mount       = "/media/<user>/<label>"  # udev automount path of the FAT32 player (Phase 4)
-size_cap_gb = 60                        # leave headroom under 64
+# Phase 4 device sync. Headless server = no automounter: the cadence-sync oneshot mounts the
+# player itself, by *label*. Relabel the player's FAT32 partition to match `label` (e.g.
+# `sudo fatlabel /dev/sdX1 RUNPLAYER`) — the udev rule fires only on ID_FS_LABEL==<label>,
+# never on a random USB stick. `mount` (old automount path) is unused now, kept for compat.
+label       = "RUNPLAYER"               # FAT32 volume label to match + mount by
+mount_point = "/mnt/runplayer"          # where the oneshot mounts it (root-owned dir)
+format      = "mp3"                      # device copy codec; cheap player wants mp3, library stays native
+size_cap_gb = 60                         # leave headroom under 64; oldest tracks rotate out over cap
+mount       = "/media/<user>/<label>"   # legacy/unused on a headless server
 
 [loudness]
 target_lufs = -16          # single-device default; -14 if mixing w/ streaming sources (Phase 2)

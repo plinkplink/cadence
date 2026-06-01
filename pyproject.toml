@@ -15,6 +15,7 @@ dependencies = [
 
 [project.scripts]
 cadence = "cadence.__main__:main"
+cadence-sync = "cadence.sync:main"   # Phase 4 udev→systemd oneshot: mount RUNPLAYER, sync, unmount
 
 [dependency-groups]
 dev = [
