@@ -18,7 +18,7 @@ import pytest
 
 from cadence import art, dedup, pipeline
 from cadence.enqueue import enqueue
-from cadence.librarian import LLMError, TagSet, clean_tags, write_tags
+from cadence.librarian import LLMError, TagSet, TagValidationError, clean_tags, write_tags
 from cadence.pipeline import DownloadResult
 from cadence.worker import Worker
 
@@ -142,6 +142,29 @@ def test_enrichment_fault_isolation(db, cfg, fixture_audio):
     assert worker.process_one() is False
 
 
+def test_unfixable_tags_fall_back_and_settle(db, cfg, fixture_audio):
+    """A deterministic TagValidationError must NOT re-queue forever (it would hammer the LLM
+    every idle pass and starve later tracks). The worker gives up with placeholder tags,
+    flips tags_cleaned=1, and the track leaves the enrichment queue."""
+    def _unfixable(raw_title, cfg):
+        raise TagValidationError("model returned null artist after 3 attempts")
+
+    worker = _worker(db, cfg, fixture_audio, clean_tags_fn=_unfixable)
+    result = enqueue(db, RICK)
+    _drain(worker)   # would never settle if the failure re-queued forever
+
+    row = db.conn().execute("SELECT * FROM tracks WHERE id = ?", (result["id"],)).fetchone()
+    assert row["status"] == "ready"
+    assert row["tags_cleaned"] == 1                 # give-up is recorded as done, not retried
+    assert row["artist"] == "Unknown Artist"        # placeholder, not invented
+    assert row["title"] == RAW_TITLE                # fall back to the raw title verbatim
+    assert row["art_done"] == 1                     # downstream art/dedup still proceed
+    assert row["fingerprint"]
+    # and it's truly settled — no work left, no LLM re-hammering
+    assert worker._claim_enrichable() is None
+    assert worker.process_one() is False
+
+
 # ---- LLM librarian: structured-output validate-and-retry (never regex) ------
 
 def test_clean_tags_retries_then_succeeds(cfg):
@@ -172,12 +195,25 @@ def test_clean_tags_retries_on_schema_violation(cfg):
     assert tags.title == "T"
 
 
-def test_clean_tags_raises_after_exhausting_retries(cfg):
+def test_clean_tags_raises_tag_validation_error_after_exhausting_retries(cfg):
+    # A deterministic schema failure raises the *specific* TagValidationError (a LLMError
+    # subclass) so the worker can tell it apart from a transient transport error and give up.
     def chat(messages, cfg):
         return "never valid"
 
-    with pytest.raises(LLMError):
+    with pytest.raises(TagValidationError):
         clean_tags("raw", cfg, chat=chat, retries=2)
+
+
+def test_clean_tags_transport_error_stays_plain_llmerror(cfg):
+    # A transport/shape failure must NOT be a TagValidationError — it's transient, the worker
+    # should keep retrying it rather than fall back to placeholder tags.
+    def chat(messages, cfg):
+        raise LLMError("ollama unreachable")
+
+    with pytest.raises(LLMError) as exc:
+        clean_tags("raw", cfg, chat=chat, retries=2)
+    assert not isinstance(exc.value, TagValidationError)
 
 
 # ---- tag embedding dispatches on container (opus / m4a / mp3) ---------------

@@ -27,6 +27,15 @@ class LLMError(PipelineError):
     """LLM call failed (transport, bad response shape, or unparseable after retries)."""
 
 
+class TagValidationError(LLMError):
+    """The model answered but couldn't produce schema-valid tags after every retry.
+
+    Distinct from a transport/shape `LLMError`: this failure is *deterministic* (the title
+    genuinely can't be parsed into artist+title, e.g. a bare/non-music title), so retrying it
+    every idle pass just burns the LLM. The worker treats it as terminal and falls back to
+    placeholder tags rather than re-queuing the track forever (see worker._enrich)."""
+
+
 class TagSet(BaseModel):
     artist: str
     title: str
@@ -79,7 +88,7 @@ def clean_tags(
                            "Reply with ONLY the JSON object, nothing else.",
             })
 
-    raise LLMError(
+    raise TagValidationError(
         f"tag cleanup failed schema validation after {retries + 1} attempts: {last_err}"
     )
 
