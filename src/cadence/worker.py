@@ -160,6 +160,7 @@ class Worker:
             track_id,
             status="downloaded",
             raw_title=result.raw_title,
+            channel=result.channel,
             filepath=str(result.path),
         )
 
@@ -239,15 +240,19 @@ class Worker:
         if not row["tags_cleaned"]:
             tags = None
             try:
-                tags = self._clean_tags(row["raw_title"], self.cfg)
+                # The channel/uploader is a hint: it's often the artist (esp. YouTube-Music
+                # '<Artist> - Topic' uploads), so feeding it lets the model resolve a real
+                # name for many otherwise-unparseable titles.
+                tags = self._clean_tags(row["raw_title"], self.cfg, channel=row["channel"])
             except librarian.TagValidationError as e:
                 # Deterministic failure: the model can't parse this title into valid tags
                 # (e.g. a bare/non-music title). Re-queuing it would hammer the LLM every
-                # idle pass forever and block later tracks. Give up with placeholder tags so
-                # the track still gets a name + thumbnail art and leaves the enrich queue.
-                tags = TagSet(artist="Unknown Artist", title=row["raw_title"])
-                log.info("track %s: tags unfixable (%s); using fallback %r",
-                         track_id, e, tags.title)
+                # idle pass forever and block later tracks. Give up with the channel as the
+                # artist (far better than 'Unknown Artist' for by-artist browsing) so the
+                # track still gets a name + thumbnail art and leaves the enrich queue.
+                tags = TagSet(artist=row["channel"] or "Unknown Artist", title=row["raw_title"])
+                log.info("track %s: tags unfixable (%s); fallback artist=%r",
+                         track_id, e, tags.artist)
             except PipelineError as e:  # transient (transport/shape) — retry on a later pass
                 self._set(track_id, error_msg=f"tags: {e}")
                 log.warning("track %s tag cleanup failed (will retry): %s", track_id, e)
@@ -319,7 +324,7 @@ class Worker:
         """Oldest ready track still missing any enrichment (loudness/BPM/tags/art/dedup)."""
         conn = self.db.conn()
         return conn.execute(
-            "SELECT id, youtube_id, filepath, raw_title, artist, title, duration_sec, "
+            "SELECT id, youtube_id, filepath, raw_title, channel, artist, title, duration_sec, "
             "loudness_done, bpm, tags_cleaned, art_done, fingerprint, trim_start_sec FROM tracks "
             "WHERE status = 'ready' "
             "AND (loudness_done = 0 OR bpm IS NULL OR tags_cleaned = 0 "

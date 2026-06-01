@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     title           TEXT,
     album           TEXT,
     year            INTEGER,
+    channel         TEXT,                     -- uploading channel/uploader (librarian hint + fallback artist)
     tags_cleaned    INTEGER NOT NULL DEFAULT 0,
     duration_sec    REAL,
     filepath        TEXT,
@@ -75,7 +76,21 @@ class Database:
         return c
 
     def init(self) -> None:
-        """Create the §6 schema. Idempotent (IF NOT EXISTS)."""
+        """Create the §6 schema and apply additive forward-migrations. Idempotent."""
         conn = self.conn()
         conn.executescript(SCHEMA)
+        self._migrate(conn)
         conn.commit()
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Add columns introduced after a DB was first created.
+
+        The §6 spine is frozen — features may not *reshape* it — but a strictly-additive
+        nullable column matches the shape of every later-phase column already in the table.
+        `CREATE TABLE IF NOT EXISTS` won't touch an existing table, so bring older DBs forward
+        with a guarded `ALTER TABLE ... ADD COLUMN` (the one alteration SQLite does cheaply).
+        """
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(tracks)")}
+        if "channel" not in cols:
+            conn.execute("ALTER TABLE tracks ADD COLUMN channel TEXT")
