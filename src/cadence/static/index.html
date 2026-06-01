@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cadence</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <h1>Cadence</h1>
+    <nav id="tabs">
+      <button data-tab="queue" class="active">Queue</button>
+      <button data-tab="library">Library</button>
+      <button data-tab="playlist">Playlist builder</button>
+      <button data-tab="settings">Settings</button>
+    </nav>
+    <button id="sync-now" title="Trigger a device sync">⟳ Sync now</button>
+  </header>
+
+  <main>
+    <!-- Queue -->
+    <section id="tab-queue" class="tab active">
+      <div id="queue-summary" class="cards"></div>
+      <p class="muted">Auto-refreshes every few seconds.</p>
+    </section>
+
+    <!-- Library -->
+    <section id="tab-library" class="tab">
+      <div class="filters">
+        <input id="f-q" type="search" placeholder="search artist / title…">
+        <select id="f-status">
+          <option value="">all statuses</option>
+          <option value="ready">ready</option>
+          <option value="queued">queued</option>
+          <option value="downloading">downloading</option>
+          <option value="processing">processing</option>
+          <option value="error">error</option>
+          <option value="duplicate">duplicate</option>
+        </select>
+        <input id="f-bpm-min" type="number" placeholder="BPM min" min="0">
+        <input id="f-bpm-max" type="number" placeholder="BPM max" min="0">
+        <select id="f-order">
+          <option value="created_desc">newest</option>
+          <option value="bpm">BPM</option>
+          <option value="artist">artist</option>
+        </select>
+        <button id="f-apply">Apply</button>
+        <span id="lib-count" class="muted"></span>
+      </div>
+      <table id="lib-table">
+        <thead>
+          <tr>
+            <th>Artist</th><th>Title</th><th>BPM</th><th>LUFS</th>
+            <th>Dur</th><th>Fmt</th><th>Status</th><th>Trim</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <!-- Playlist builder -->
+    <section id="tab-playlist" class="tab">
+      <div class="filters">
+        <label>BPM <input id="p-bpm-min" type="number" value="165" min="0"></label>
+        <label>– <input id="p-bpm-max" type="number" value="175" min="0"></label>
+        <label>minutes <input id="p-target" type="number" value="40" min="1"></label>
+        <button id="p-build">Build</button>
+        <input id="p-name" type="text" placeholder="playlist name">
+        <button id="p-save" disabled>Save to device</button>
+        <span id="p-summary" class="muted"></span>
+      </div>
+      <table id="p-table">
+        <thead><tr><th>Artist</th><th>Title</th><th>BPM</th><th>Dur</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <h3>Saved playlists <span class="muted">(written as .m3u on the next sync)</span></h3>
+      <table id="p-saved">
+        <thead><tr><th>Name</th><th>Band</th><th>Target</th><th>Tracks</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <!-- Settings -->
+    <section id="tab-settings" class="tab">
+      <h3>Librarian system prompt <span id="prompt-default" class="muted"></span></h3>
+      <p class="muted">Affects tracks cleaned <em>after</em> you save — already-tagged tracks are not re-run.</p>
+      <textarea id="prompt-text" rows="12"></textarea>
+      <div>
+        <button id="prompt-save">Save prompt</button>
+        <span id="prompt-status" class="muted"></span>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast"></div>
+
+  <!-- Trim modal -->
+  <div id="trim-modal" class="modal hidden">
+    <div class="modal-box">
+      <h3>Trim track</h3>
+      <p id="trim-track" class="muted"></p>
+      <label>start (s) <input id="trim-start" type="number" step="0.01" min="0"></label>
+      <label>end (s) <input id="trim-end" type="number" step="0.01" min="0"></label>
+      <p id="trim-dur" class="muted"></p>
+      <div>
+        <button id="trim-save">Save</button>
+        <button id="trim-cancel" class="secondary">Cancel</button>
+        <span id="trim-err" class="err"></span>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

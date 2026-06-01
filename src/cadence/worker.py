@@ -31,8 +31,11 @@ from typing import Callable
 
 from . import art, dedup, librarian, pipeline
 from .config import Config
-from .db import Database
+from .db import Database, get_setting
 from .librarian import TagSet
+
+# settings key holding the dashboard-editable librarian system prompt (see db.settings table).
+LIBRARIAN_PROMPT_KEY = "librarian_system_prompt"
 from .pipeline import AudioFacts, DownloadResult, PipelineError
 
 log = logging.getLogger("cadence.worker")
@@ -242,8 +245,13 @@ class Worker:
             try:
                 # The channel/uploader is a hint: it's often the artist (esp. YouTube-Music
                 # '<Artist> - Topic' uploads), so feeding it lets the model resolve a real
-                # name for many otherwise-unparseable titles.
-                tags = self._clean_tags(row["raw_title"], self.cfg, channel=row["channel"])
+                # name for many otherwise-unparseable titles. The system prompt is whatever the
+                # user last saved in the dashboard (falls back to the built-in default).
+                tags = self._clean_tags(
+                    row["raw_title"], self.cfg,
+                    channel=row["channel"],
+                    system_prompt=self._librarian_prompt(),
+                )
             except librarian.TagValidationError as e:
                 # Deterministic failure: the model can't parse this title into valid tags
                 # (e.g. a bare/non-music title). Re-queuing it would hammer the LLM every
@@ -312,6 +320,15 @@ class Worker:
         return progress
 
     # ---- db helpers ---------------------------------------------------------
+
+    def _librarian_prompt(self) -> str:
+        """The effective librarian system prompt: the user's saved override, else the default.
+
+        Read fresh each cleanup so a dashboard edit takes effect on the next track without a
+        restart. Edits only affect tracks cleaned *after* the change (already-cleaned tracks
+        have `tags_cleaned=1` and never re-run).
+        """
+        return get_setting(self.db.conn(), LIBRARIAN_PROMPT_KEY, librarian._SYSTEM)
 
     def _claim_next(self):
         conn = self.db.conn()

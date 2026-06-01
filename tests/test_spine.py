@@ -27,7 +27,7 @@ from cadence.worker import Worker
 _FAKE_ENRICH = dict(
     measure_loudness=lambda path, cfg: -16.0,
     detect_bpm=lambda path: 120.0,
-    clean_tags=lambda raw_title, cfg, channel=None: TagSet(artist="A", title="T"),
+    clean_tags=lambda raw_title, cfg, channel=None, system_prompt=None: TagSet(artist="A", title="T"),
     write_tags=lambda path, tags: None,
 )
 
