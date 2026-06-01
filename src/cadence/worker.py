@@ -237,23 +237,37 @@ class Worker:
 
         # LLM tag cleanup: raw_title -> structured tags, embedded in the file.
         if not row["tags_cleaned"]:
+            tags = None
             try:
                 tags = self._clean_tags(row["raw_title"], self.cfg)
-                self._write_tags(path, tags)
-                self._set(
-                    track_id,
-                    artist=tags.artist,
-                    title=tags.title,
-                    album=tags.album,
-                    year=tags.year,
-                    tags_cleaned=1,
-                )
-                log.info("track %s tags cleaned: %s — %s", track_id, tags.artist, tags.title)
-                tags_ok, artist, title = True, tags.artist, tags.title
-                progress = True
-            except PipelineError as e:  # LLMError is a PipelineError subclass
+            except librarian.TagValidationError as e:
+                # Deterministic failure: the model can't parse this title into valid tags
+                # (e.g. a bare/non-music title). Re-queuing it would hammer the LLM every
+                # idle pass forever and block later tracks. Give up with placeholder tags so
+                # the track still gets a name + thumbnail art and leaves the enrich queue.
+                tags = TagSet(artist="Unknown Artist", title=row["raw_title"])
+                log.info("track %s: tags unfixable (%s); using fallback %r",
+                         track_id, e, tags.title)
+            except PipelineError as e:  # transient (transport/shape) — retry on a later pass
                 self._set(track_id, error_msg=f"tags: {e}")
-                log.warning("track %s tag cleanup failed: %s", track_id, e)
+                log.warning("track %s tag cleanup failed (will retry): %s", track_id, e)
+            if tags is not None:
+                try:
+                    self._write_tags(path, tags)
+                    self._set(
+                        track_id,
+                        artist=tags.artist,
+                        title=tags.title,
+                        album=tags.album,
+                        year=tags.year,
+                        tags_cleaned=1,
+                    )
+                    log.info("track %s tags set: %s — %s", track_id, tags.artist, tags.title)
+                    tags_ok, artist, title = True, tags.artist, tags.title
+                    progress = True
+                except PipelineError as e:
+                    self._set(track_id, error_msg=f"tags: write failed: {e}")
+                    log.warning("track %s tag write failed: %s", track_id, e)
 
         # Dedup: key cleaned artist+title; a collision with an earlier ready track demotes
         # this (later) copy to status='duplicate'. Needs clean tags. A non-null fingerprint
