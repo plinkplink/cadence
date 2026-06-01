@@ -32,3 +32,8 @@ size_cap_gb = 60                        # leave headroom under 64
 
 [loudness]
 target_lufs = -16          # single-device default; -14 if mixing w/ streaming sources (Phase 2)
+
+[art]
+musicbrainz_enabled = true   # fetch a real cover (MusicBrainz → Cover Art Archive) when tags are
+                             # clean; always falls back to the YouTube thumbnail (Phase 2)
+user_agent          = "Cadence/0.1 ( https://github.com/plinkplink/cadence )"  # required by MB API policy

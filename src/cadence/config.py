@@ -63,6 +63,12 @@ class Loudness:
 
 
 @dataclass(frozen=True)
+class Art:
+    musicbrainz_enabled: bool   # query MusicBrainz/Cover Art Archive when tags are clean
+    user_agent: str             # MB requires an identifying UA (their API policy)
+
+
+@dataclass(frozen=True)
 class Config:
     paths: Paths
     download: Download
@@ -72,6 +78,7 @@ class Config:
     bpm: BPM
     device: Device
     loudness: Loudness
+    art: Art
 
 
 def from_dict(data: dict) -> Config:
@@ -84,6 +91,7 @@ def from_dict(data: dict) -> Config:
     bpm = data.get("bpm", {})
     dev = data.get("device", {})
     loud = data.get("loudness", {})
+    art = data.get("art", {})
 
     transcode = dl.get("transcode", "native")
     if transcode not in ("native", "mp3"):
@@ -117,6 +125,13 @@ def from_dict(data: dict) -> Config:
             size_cap_gb=int(dev.get("size_cap_gb", 60)),
         ),
         loudness=Loudness(target_lufs=float(loud.get("target_lufs", -16))),
+        art=Art(
+            musicbrainz_enabled=bool(art.get("musicbrainz_enabled", True)),
+            user_agent=art.get(
+                "user_agent",
+                "Cadence/0.1 ( https://github.com/plinkplink/cadence )",
+            ),
+        ),
     )
 
 

@@ -16,7 +16,7 @@ from pathlib import Path
 import mutagen
 import pytest
 
-from cadence import pipeline
+from cadence import art, dedup, pipeline
 from cadence.enqueue import enqueue
 from cadence.librarian import LLMError, TagSet, clean_tags, write_tags
 from cadence.pipeline import DownloadResult
@@ -26,6 +26,14 @@ RICK = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 RAW_TITLE = "Rick Astley - Never Gonna Give You Up (Official Video)"
 CLEAN = TagSet(artist="Rick Astley", title="Never Gonna Give You Up",
                album="Whenever You Need Somebody", year=1987)
+
+# A stand-in cover: a JPEG magic header + filler. mutagen embeds arbitrary bytes, so the
+# default gate runs real embed/readback without needing a real encoder (that's smoke turf).
+FAKE_ART = b"\xff\xd8\xff\xe0" + b"\x00" * 256
+
+
+def _fake_fetch_art(youtube_id, artist, title, cfg):
+    return FAKE_ART
 
 
 # ---- test helpers ------------------------------------------------------------
@@ -44,8 +52,9 @@ def _fake_clean_tags(raw_title, cfg):
     return CLEAN
 
 
-def _worker(db, cfg, fixture_audio, *, clean_tags_fn=_fake_clean_tags) -> Worker:
-    """A worker with real DSP seams but a mocked (offline) LLM librarian."""
+def _worker(db, cfg, fixture_audio, *, clean_tags_fn=_fake_clean_tags,
+            fetch_art_fn=_fake_fetch_art) -> Worker:
+    """A worker with real DSP seams but mocked (offline) network: LLM librarian + art fetch."""
     return Worker(
         db, cfg,
         download=_fake_download(fixture_audio),
@@ -54,6 +63,8 @@ def _worker(db, cfg, fixture_audio, *, clean_tags_fn=_fake_clean_tags) -> Worker
         detect_bpm=pipeline.detect_bpm,
         clean_tags=clean_tags_fn,
         write_tags=write_tags,
+        fetch_art=fetch_art_fn,
+        embed_art=art.embed_art,
         sleep=lambda _s: None,
     )
 
@@ -86,12 +97,17 @@ def test_enrichment_drives_ready_track_to_fully_enriched(db, cfg, fixture_audio)
     assert row["album"] == "Whenever You Need Somebody"
     assert row["year"] == 1987
     assert row["tags_cleaned"] == 1
+    # album art embedded + dedup key recorded (the deferred Phase 2 features)
+    assert row["art_done"] == 1
+    assert row["fingerprint"]  # normalized artist+title key
 
     # ...and embedded in the file on disk
     audio = mutagen.File(row["filepath"], easy=True)
     assert audio["artist"] == ["Rick Astley"]
     assert audio["title"] == ["Never Gonna Give You Up"]
     assert audio["date"] == ["1987"]
+    # the cover rode along into the opus container (Vorbis metadata_block_picture)
+    assert mutagen.File(row["filepath"]).get("metadata_block_picture")
 
 
 def test_enrichment_is_idempotent(db, cfg, fixture_audio):
@@ -210,3 +226,89 @@ def test_detect_bpm_on_known_click_train(tmp_path):
     # tempo estimators land on a metrical multiple; accept the 120 family.
     assert detected > 0
     assert any(abs(detected - t) < 8 for t in (60, 120, 240))
+
+
+# ---- dedup: a re-ingested duplicate is caught (§8 P2 gate) -------------------
+
+SECOND = "https://youtu.be/abcdefghijk"  # different youtube_id, same song after cleanup
+
+
+def test_dedup_catches_reingested_duplicate(db, cfg, fixture_audio):
+    # Both URLs clean to the SAME tags (the librarian is mocked to CLEAN), so the second
+    # ingest collides on the normalized artist+title key and gets demoted.
+    worker = _worker(db, cfg, fixture_audio)
+    first = enqueue(db, RICK)
+    second = enqueue(db, SECOND)
+    _drain(worker)
+
+    r1 = db.conn().execute("SELECT * FROM tracks WHERE id = ?", (first["id"],)).fetchone()
+    r2 = db.conn().execute("SELECT * FROM tracks WHERE id = ?", (second["id"],)).fetchone()
+
+    assert r1["status"] == "ready"          # earliest ingest stays canonical
+    assert r2["status"] == "duplicate"      # later copy demoted (excluded from P4 sync)
+    assert r1["fingerprint"] == r2["fingerprint"]
+    assert str(first["id"]) in (r2["error_msg"] or "")
+    # a demoted duplicate skips the pointless art fetch
+    assert r2["art_done"] == 0
+
+
+def test_dedup_key_folds_case_accents_and_feat_clutter():
+    assert dedup.dedup_key("Sigur Rós", "Hoppípolla") == dedup.dedup_key("sigur ros", "HOPPIPOLLA")
+    assert (dedup.dedup_key("Eminem", "Lose Yourself (feat. Foo)")
+            == dedup.dedup_key("EMINEM", "Lose Yourself"))
+    # "with" is a title word, not a feat marker — must NOT be stripped
+    assert dedup.dedup_key("X", "Gone with the Wind") != dedup.dedup_key("X", "Gone")
+    assert dedup.dedup_key("A", "B") != dedup.dedup_key("A", "C")
+
+
+# ---- album art: source ordering + container-agnostic embedding --------------
+
+def test_fetch_art_prefers_cover_art_archive_when_tags_clean(cfg):
+    calls = []
+
+    def http_get(url, *, headers=None, params=None):
+        calls.append(url)
+        if "musicbrainz.org" in url:
+            return b'{"recordings":[{"releases":[{"id":"REL-MBID"}]}]}'
+        if "coverartarchive.org" in url:
+            return b"COVERBYTES"
+        return b"THUMB"
+
+    img = art.fetch_art("vid12345678", "Daft Punk", "Around the World", cfg, http_get=http_get)
+    assert img == b"COVERBYTES"
+    assert not any("ytimg" in u for u in calls)  # never fell back to the thumbnail
+
+
+def test_fetch_art_falls_back_to_youtube_thumbnail(cfg):
+    def http_get(url, *, headers=None, params=None):
+        if "musicbrainz.org" in url:
+            return b'{"recordings":[]}'           # no MB match
+        if "maxresdefault" in url:
+            return None                           # not generated for this video
+        if "hqdefault" in url:
+            return b"THUMB"
+        return None
+
+    img = art.fetch_art("vid12345678", "Nobody", "Nothing", cfg, http_get=http_get)
+    assert img == b"THUMB"
+
+
+def test_embed_art_across_containers(tmp_path, fixture_audio):
+    import mutagen.mp4
+
+    opus = tmp_path / "x.opus"
+    shutil.copy(fixture_audio, opus)
+    art.embed_art(opus, FAKE_ART)
+    assert mutagen.File(str(opus)).get("metadata_block_picture")
+
+    m4a = tmp_path / "x.m4a"
+    subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                    "-i", str(fixture_audio), "-c:a", "aac", "-b:a", "128k", str(m4a)], check=True)
+    art.embed_art(m4a, FAKE_ART)
+    assert mutagen.mp4.MP4(str(m4a)).get("covr")
+
+    mp3 = tmp_path / "x.mp3"
+    subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error",
+                    "-i", str(fixture_audio), "-c:a", "libmp3lame", str(mp3)], check=True)
+    art.embed_art(mp3, FAKE_ART)
+    assert mutagen.File(str(mp3)).tags.getall("APIC")

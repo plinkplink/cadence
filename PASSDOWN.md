@@ -5,6 +5,26 @@ this file is the running log of "done / deferred / gotchas". Newest at top.
 
 ## State
 
+- **Phase 2 (processors) deferred features — album art + dedup: COMPLETE, gate (a) green.**
+  Both now run in the same idle-drain enrichment tier, gated on clean tags (§8 mini-DAG):
+  - **Album art** ([art.py](src/cadence/art.py)): `fetch_art` resolves a real cover via
+    MusicBrainz → Cover Art Archive **when tags are clean**, falling back to the YouTube
+    thumbnail (`i.ytimg.com/.../maxresdefault→hqdefault`), so "thumbnail always" holds even
+    with no MB match. `embed_art` embeds it in-file, container-dispatched (Vorbis
+    `metadata_block_picture` / MP4 `covr` / ID3 `APIC`). `art_done` flips only on a
+    successful embed, so a transient network miss just retries on a later idle pass.
+  - **Dedup** ([dedup.py](src/cadence/dedup.py)): a normalized artist+title key (the cheap
+    "title-path") stored in the frozen-schema `fingerprint` column; a collision with an
+    earlier `ready` track demotes the *later* copy to **`status='duplicate'`** (see decision
+    below). Runs before art so a duplicate skips the pointless cover fetch.
+  - Both are fault-isolated and idempotent off their §6 flags (`art_done`, `fingerprint
+    IS NULL`), matching the core-3 pattern. New deterministic tests in
+    [tests/test_enrich.py](tests/test_enrich.py) mock only the network (LLM + `fetch_art`)
+    and run real mutagen embedding on the fixture; 25 pass / 2 smoke deselected.
+  - **Gate (b): GREEN.** `test_real_enrichment_end_to_end` now also asserts `art_done` +
+    `fingerprint` on the all-real worker and was re-run this session (`uv run pytest -m
+    smoke` → 2 passed in ~34s): real download → loudness → BPM → live Ollama tags → real
+    cover embed (MusicBrainz/CAA or YouTube thumbnail) → dedup key, on the LAN box.
 - **Phase 2 (processors) core-3: COMPLETE, gate (a) green.** Once the queue is empty the
   worker runs a second drain tier over `ready` tracks: **loudness** (measure-only via ffmpeg
   `loudnorm` analysis → `loudness_lufs`/`loudness_done`; gain is deferred to the Phase 4
@@ -29,8 +49,38 @@ this file is the running log of "done / deferred / gotchas". Newest at top.
 - Helper runs via `uv run cadence` on this box (Debian, LAN `192.168.50.112:8765`).
   systemd units are in `deploy/` but not yet installed (still launched by hand).
 
+## Decisions locked this session (album art + dedup)
+
+- **Dedup demotes the later copy to `status='duplicate'` — a NEW lifecycle value beyond the
+  §6 comment enum** (`queued|downloading|downloaded|processing|ready|error`). Rationale: the
+  frozen schema has no spare boolean to mark a dup, `fingerprint` holds the dedup key, and
+  Phase 4 already copies only `status='ready'` tracks — so `'duplicate'` *automatically*
+  excludes it from device sync, which is exactly the desired effect. Fully reversible (flip
+  back to `'ready'`). **Flag if you'd rather not expand the status vocabulary** — the only
+  schema-frozen alternative is overloading `error_msg`, which is worse. The original
+  (lowest-id) ingest stays the canonical `ready` track; the file is left on disk (cheap,
+  re-derivable; a Phase 4 dashboard can surface dups for manual resolution).
+- **Album art is embedded in-file** (mutagen), consistent with tag embedding — no sidecar.
+- **Dedup v1 = normalized-exact key on *cleaned* tags**, not true fuzzy. Because tag cleanup
+  already strips the channel noise that made two uploads differ, normalized-exact behaves
+  like a fuzzy match on the raw titles. Normalizer folds case/accents (NFKD→ascii), strips a
+  trailing `feat./ft./featuring` clause, and reduces to alnum tokens. `"with"` is
+  deliberately NOT stripped (it's a title word — "Gone with the Wind").
+
 ## Deferred — pick up later
 
+- [ ] **Chromaprint / fuzzy dedup (harder path).** v1 catches same-song re-uploads via
+      cleaned tags only. Acoustic dedup (different masters, live vs studio, or tracks whose
+      tags never cleaned) needs Chromaprint — `pyacoustid` + the **`fpcalc` binary** (not yet
+      installed; no apt on this box, find a static build like ffmpeg). rapidfuzz near-match
+      on the key is a lighter middle option (new dep). Store the Chromaprint in `fingerprint`
+      alongside/instead of the tag key when built.
+- [ ] **Album art on non-music / tag-cleanup-failed tracks.** Art is gated on `tags_cleaned`
+      (the §8 mini-DAG), so a track whose librarian pass never validates (e.g. a non-music
+      clip → null artist) never gets even the always-available YouTube thumbnail, and stays
+      mildly re-claimed every poll interval (loudness/bpm done, tags/art/dedup all skip →
+      no-progress → throttled to 5s, same as a stuck Ollama). If non-music ingestion ever
+      matters, consider an un-gated thumbnail-only path.
 - [ ] **Install a JS runtime for yt-dlp (hardening).** yt-dlp warns:
       *"No supported JavaScript runtime could be found … extraction without a JS runtime has
       been deprecated, and some formats may be missing."* It works today, but some videos may
@@ -41,6 +91,31 @@ this file is the running log of "done / deferred / gotchas". Newest at top.
       Options when it matters: flip `[download].transcode = "mp3"` in `config.toml` and
       reprocess (schema's `audio_format` already accounts for it), or rely on the planned
       Shokz-style upgrade. This is spec §2 behavior, just flagged concretely here.
+
+## Gotchas learned this session (album art + dedup)
+
+- **mutagen cover embedding is NOT covered by `easy=True`** (which the tag writer uses) — it
+  needs per-container handling: opus/ogg via a base64 FLAC `Picture` in
+  `metadata_block_picture`, m4a via `MP4Cover` in `covr`, mp3 via an `APIC` ID3 frame.
+  `art.embed_art` dispatches on suffix; the unit test round-trips all three on the fixture.
+- **The art unit test uses fake image bytes** (`b"\xff\xd8\xff\xe0" + padding`). mutagen
+  embeds arbitrary bytes without validating them, so the default gate needs no real encoder
+  / no Pillow — real cover bytes are smoke-test turf.
+- **Dedup ran before art on purpose** in `_enrich`: a duplicate is demoted first so it skips
+  the (wasted) cover fetch. loudness/bpm still run on a duplicate before it's caught (they're
+  earlier in the method and tag-independent) — minor wasted CPU, accepted for v1.
+- **`fingerprint IS NULL` is the dedup done-flag** (no new column). Once set, dedup never
+  re-runs for that track; that's why a demoted dup keeps its key and the canonical stays
+  `ready`.
+- **Dedup only looks *backward* (`id < track_id`)**, which assumes tags clean in id-order —
+  true for the normal serial drain. The one miss: if an earlier-id track's tag cleanup fails
+  and only succeeds *after* a later-id copy was already keyed, the later copy became the
+  "original" and the earlier one won't catch it (it only scans lower ids). Rare (needs
+  out-of-order cleaning); if it bites, switch `find_duplicate` to scan any same-key `ready`
+  track and demote the higher id. Documented, not fixed for v1.
+- No new dependencies — album art + dedup are httpx + mutagen + stdlib (`unicodedata`/`re`).
+  MusicBrainz requires an identifying `User-Agent` (their API policy) → new `[art]` config
+  section (`musicbrainz_enabled`, `user_agent`), both defaulted so existing configs still load.
 
 ## Gotchas learned this session (Phase 2)
 

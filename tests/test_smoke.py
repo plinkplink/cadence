@@ -61,3 +61,6 @@ def test_real_enrichment_end_to_end(db, cfg):
     assert row["loudness_done"] == 1 and isinstance(row["loudness_lufs"], float)
     assert row["bpm"] and row["bpm"] > 0
     assert row["tags_cleaned"] == 1 and row["artist"] and row["title"]
+    # deferred-feature additions: real cover (MB/CAA or YouTube thumbnail) + dedup key
+    assert row["art_done"] == 1
+    assert row["fingerprint"]

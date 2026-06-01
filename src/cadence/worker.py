@@ -27,7 +27,7 @@ import time
 from datetime import datetime, timezone
 from typing import Callable
 
-from . import librarian, pipeline
+from . import art, dedup, librarian, pipeline
 from .config import Config
 from .db import Database
 from .librarian import TagSet
@@ -54,6 +54,8 @@ class Worker:
         detect_bpm: Callable[..., float] = pipeline.detect_bpm,
         clean_tags: Callable[..., TagSet] = librarian.clean_tags,
         write_tags: Callable[..., None] = librarian.write_tags,
+        fetch_art: Callable[..., bytes | None] = art.fetch_art,
+        embed_art: Callable[..., None] = art.embed_art,
         sleep: Callable[[float], None] = time.sleep,
     ):
         self.db = db
@@ -64,6 +66,8 @@ class Worker:
         self._detect_bpm = detect_bpm
         self._clean_tags = clean_tags
         self._write_tags = write_tags
+        self._fetch_art = fetch_art
+        self._embed_art = embed_art
         self._sleep = sleep
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -185,6 +189,11 @@ class Worker:
             log.warning("track %s is ready but has no filepath; skipping enrichment", track_id)
             return False
 
+        # Art and dedup depend on clean tags (§8 mini-DAG). Track the cleaned artist/title
+        # so a track whose tags land *this* pass can also get art/dedup next pass.
+        tags_ok = bool(row["tags_cleaned"])
+        artist, title = row["artist"], row["title"]
+
         # Loudness: measure + store (gain is baked in at Phase 4 export, not here).
         if not row["loudness_done"]:
             try:
@@ -221,10 +230,46 @@ class Worker:
                     tags_cleaned=1,
                 )
                 log.info("track %s tags cleaned: %s — %s", track_id, tags.artist, tags.title)
+                tags_ok, artist, title = True, tags.artist, tags.title
                 progress = True
             except PipelineError as e:  # LLMError is a PipelineError subclass
                 self._set(track_id, error_msg=f"tags: {e}")
                 log.warning("track %s tag cleanup failed: %s", track_id, e)
+
+        # Dedup: key cleaned artist+title; a collision with an earlier ready track demotes
+        # this (later) copy to status='duplicate'. Needs clean tags. A non-null fingerprint
+        # is the done-flag, so this runs exactly once per track. Run before art so a
+        # duplicate skips the pointless cover fetch.
+        is_duplicate = False
+        if tags_ok and row["fingerprint"] is None:
+            key = dedup.dedup_key(artist, title)
+            original = dedup.find_duplicate(self.db.conn(), track_id, key)
+            if original is not None:
+                is_duplicate = True
+                self._set(track_id, fingerprint=key, status="duplicate",
+                          error_msg=f"duplicate of track {original}")
+                log.info("track %s is a duplicate of track %s", track_id, original)
+            else:
+                self._set(track_id, fingerprint=key)
+                log.info("track %s dedup key recorded", track_id)
+            progress = True
+
+        # Album art: real cover (MusicBrainz/CAA) when tags are clean, else YouTube
+        # thumbnail. Needs clean tags (mini-DAG); art_done flips only on a successful embed,
+        # so a transient network miss just retries on a later idle pass.
+        if tags_ok and not is_duplicate and not row["art_done"]:
+            try:
+                image = self._fetch_art(row["youtube_id"], artist, title, self.cfg)
+                if image:
+                    self._embed_art(path, image)
+                    self._set(track_id, art_done=1)
+                    log.info("track %s art embedded (%d bytes)", track_id, len(image))
+                    progress = True
+                else:
+                    log.info("track %s: no art found this pass; will retry", track_id)
+            except PipelineError as e:
+                self._set(track_id, error_msg=f"art: {e}")
+                log.warning("track %s art embedding failed: %s", track_id, e)
 
         return progress
 
@@ -238,12 +283,14 @@ class Worker:
         ).fetchone()
 
     def _claim_enrichable(self):
-        """Oldest ready track still missing any of loudness / BPM / cleaned tags."""
+        """Oldest ready track still missing any enrichment (loudness/BPM/tags/art/dedup)."""
         conn = self.db.conn()
         return conn.execute(
-            "SELECT id, filepath, raw_title, loudness_done, bpm, tags_cleaned FROM tracks "
+            "SELECT id, youtube_id, filepath, raw_title, artist, title, "
+            "loudness_done, bpm, tags_cleaned, art_done, fingerprint FROM tracks "
             "WHERE status = 'ready' "
-            "AND (loudness_done = 0 OR bpm IS NULL OR tags_cleaned = 0) "
+            "AND (loudness_done = 0 OR bpm IS NULL OR tags_cleaned = 0 "
+            "     OR art_done = 0 OR fingerprint IS NULL) "
             "ORDER BY id LIMIT 1"
         ).fetchone()
 
