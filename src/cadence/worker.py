@@ -11,12 +11,14 @@ On transient failure: increment `attempts`, exponential backoff, retry; only aft
 never crashes on a track failure.
 
 Phase 2 adds a second drain tier: once the queue is empty, the worker enriches `ready`
-tracks (loudness measure, BPM, LLM tag cleanup), keyed off the §6 flags/values so it's
-idempotent and self-healing. `ready` stays the terminal status — enrichment fills nullable
-columns without a new state. Downloads are prioritized over enrichment.
+tracks (loudness measure, BPM, LLM tag cleanup, album art, dedup), keyed off the §6
+flags/values so it's idempotent and self-healing. Phase 3 adds auto-silence-trim detection
+to the same tier. `ready` stays the terminal status — enrichment fills nullable columns
+without a new state. Downloads are prioritized over enrichment.
 
-Pipeline seams (`download`/`probe`/`measure_loudness`/`detect_bpm`/`clean_tags`/
-`write_tags`) and `sleep` are injected so the gate test can substitute deterministic fakes.
+Pipeline seams (`download`/`probe`/`measure_loudness`/`detect_bpm`/`detect_silence`/
+`clean_tags`/`write_tags`/`fetch_art`/`embed_art`) and `sleep` are injected so the gate test
+can substitute deterministic fakes.
 """
 
 from __future__ import annotations
@@ -52,6 +54,7 @@ class Worker:
         probe: Callable[..., AudioFacts] = pipeline.probe,
         measure_loudness: Callable[..., float] = pipeline.measure_loudness,
         detect_bpm: Callable[..., float] = pipeline.detect_bpm,
+        detect_silence: Callable[..., tuple[float, float]] = pipeline.detect_silence_trim,
         clean_tags: Callable[..., TagSet] = librarian.clean_tags,
         write_tags: Callable[..., None] = librarian.write_tags,
         fetch_art: Callable[..., bytes | None] = art.fetch_art,
@@ -64,6 +67,7 @@ class Worker:
         self._probe = probe
         self._measure_loudness = measure_loudness
         self._detect_bpm = detect_bpm
+        self._detect_silence = detect_silence
         self._clean_tags = clean_tags
         self._write_tags = write_tags
         self._fetch_art = fetch_art
@@ -216,6 +220,21 @@ class Worker:
                 self._set(track_id, error_msg=f"bpm: {e}")
                 log.warning("track %s BPM detection failed: %s", track_id, e)
 
+        # Auto-silence-trim: detect leading/trailing silence and store the trim points
+        # (measure-only; the cut is applied at Phase 4 export, like loudness gain). Tag-
+        # independent and order-free, alongside loudness/BPM. `trim_start_sec IS NULL` is the
+        # done-flag — the §6 column doubles as the flag, like dedup's `fingerprint` — so it
+        # runs exactly once and a later manual trim (Phase 4 dashboard) is never clobbered.
+        if row["trim_start_sec"] is None and row["duration_sec"] is not None:
+            try:
+                start, end = self._detect_silence(path, row["duration_sec"], self.cfg)
+                self._set(track_id, trim_start_sec=start, trim_end_sec=end)
+                log.info("track %s trim window: [%.2f, %.2f]", track_id, start, end)
+                progress = True
+            except PipelineError as e:
+                self._set(track_id, error_msg=f"trim: {e}")
+                log.warning("track %s silence detection failed: %s", track_id, e)
+
         # LLM tag cleanup: raw_title -> structured tags, embedded in the file.
         if not row["tags_cleaned"]:
             try:
@@ -286,11 +305,11 @@ class Worker:
         """Oldest ready track still missing any enrichment (loudness/BPM/tags/art/dedup)."""
         conn = self.db.conn()
         return conn.execute(
-            "SELECT id, youtube_id, filepath, raw_title, artist, title, "
-            "loudness_done, bpm, tags_cleaned, art_done, fingerprint FROM tracks "
+            "SELECT id, youtube_id, filepath, raw_title, artist, title, duration_sec, "
+            "loudness_done, bpm, tags_cleaned, art_done, fingerprint, trim_start_sec FROM tracks "
             "WHERE status = 'ready' "
             "AND (loudness_done = 0 OR bpm IS NULL OR tags_cleaned = 0 "
-            "     OR art_done = 0 OR fingerprint IS NULL) "
+            "     OR art_done = 0 OR fingerprint IS NULL OR trim_start_sec IS NULL) "
             "ORDER BY id LIMIT 1"
         ).fetchone()
 

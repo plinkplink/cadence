@@ -231,3 +231,89 @@ def detect_bpm(path: Path) -> float:
     if not bpm or bpm <= 0:
         raise PipelineError(f"librosa returned no usable BPM for {path}")
     return bpm
+
+
+# --- Phase 3 editing & ingestion: silence-trim detection + playlist expand -----
+#
+# Both are external-process seams like download/probe so the gate can run the real binaries
+# on synthesized fixtures (silence detection) or mock the subprocess (playlist expand).
+
+
+_SILENCE_START_RE = re.compile(r"silence_start:\s*(-?[\d.]+)")
+_SILENCE_END_RE = re.compile(r"silence_end:\s*(-?[\d.]+)")
+_EDGE_EPS_S = 0.25  # tolerance for "touches the start/end of the file"
+
+
+def detect_silence_trim(path: Path, duration_sec: float, cfg: Config) -> tuple[float, float]:
+    """Detect leading/trailing silence and return `(trim_start_sec, trim_end_sec)` bounds.
+
+    Measure-only, mirroring loudness (the §8 P2 locked decision): we store the trim *points*
+    and the actual cut is baked into the device copy at Phase 4 export, keeping the library a
+    pristine native bitstream. We therefore use ffmpeg `silencedetect` — which only *reports*
+    silence intervals on stderr — rather than `silenceremove`, which would rewrite the audio.
+
+    Always returns concrete bounds: `trim_start_sec` is 0.0 with no leading silence and
+    `trim_end_sec` is `duration_sec` with no trailing silence, so `[start, end]` is always a
+    valid play window (a silence-free track yields `[0.0, duration]`, an effective no-op).
+    """
+    path = Path(path)
+    cmd = [
+        "ffmpeg", "-nostdin", "-hide_banner", "-i", str(path),
+        "-af", f"silencedetect=noise={cfg.trim.silence_threshold_db}dB:d={cfg.trim.min_silence_sec}",
+        "-f", "null", "-",
+    ]
+    # silencedetect logs its intervals to stderr; -f null discards the (unused) re-encode.
+    stderr = _run(cmd, timeout=300).stderr
+    intervals = _parse_silence_intervals(stderr)
+
+    trim_start = 0.0
+    trim_end = duration_sec
+    for start, end in intervals:
+        # Leading silence: an interval that begins at (or just after) the file start.
+        if start <= _EDGE_EPS_S and end is not None:
+            trim_start = max(trim_start, end)
+        # Trailing silence: an interval that runs to (near) the end of the file. ffmpeg emits
+        # a paired silence_end at EOF, but treat a dangling start as trailing too.
+        if end is None or end >= duration_sec - _EDGE_EPS_S:
+            trim_end = min(trim_end, start)
+
+    # Guard against an all-silence clip or any inverted window: fall back to the full file.
+    if trim_end <= trim_start:
+        return 0.0, duration_sec
+    return trim_start, trim_end
+
+
+def _parse_silence_intervals(stderr: str) -> list[tuple[float, float | None]]:
+    """Pair silencedetect's `silence_start`/`silence_end` log lines into intervals."""
+    intervals: list[tuple[float, float | None]] = []
+    pending_start: float | None = None
+    for line in stderr.splitlines():
+        m = _SILENCE_START_RE.search(line)
+        if m:
+            pending_start = float(m.group(1))
+            continue
+        m = _SILENCE_END_RE.search(line)
+        if m and pending_start is not None:
+            intervals.append((pending_start, float(m.group(1))))
+            pending_start = None
+    if pending_start is not None:  # silence ran to EOF without a paired end
+        intervals.append((pending_start, None))
+    return intervals
+
+
+def expand_playlist(url: str, cfg: Config) -> list[str]:
+    """Expand a playlist URL into its video watch-URLs WITHOUT downloading anything.
+
+    `--flat-playlist` reads only the playlist's entry list (no per-video network fetch), so
+    this stays fast even for large playlists. Each id is rendered as a canonical watch URL so
+    the existing single-enqueue path (`extract_youtube_id`) handles it unchanged — playlist
+    ingestion is just the Phase 1 spine looped over N urls (§8 P3, §11 single enqueue path).
+    """
+    cmd = [
+        "yt-dlp", "--flat-playlist", "--no-warnings",
+        "--print", "%(id)s",
+        url,
+    ]
+    out = _run(cmd, timeout=300).stdout
+    ids = [line.strip() for line in out.splitlines() if line.strip()]
+    return [f"https://www.youtube.com/watch?v={vid}" for vid in ids]

@@ -37,3 +37,7 @@ target_lufs = -16          # single-device default; -14 if mixing w/ streaming s
 musicbrainz_enabled = true   # fetch a real cover (MusicBrainz → Cover Art Archive) when tags are
                              # clean; always falls back to the YouTube thumbnail (Phase 2)
 user_agent          = "Cadence/0.1 ( https://github.com/plinkplink/cadence )"  # required by MB API policy
+
+[trim]
+silence_threshold_db = -50   # level below this (dBFS) counts as silence (Phase 3 auto-trim)
+min_silence_sec      = 0.5   # shortest silence run worth trimming; measured only, cut at P4 export

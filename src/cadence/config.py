@@ -69,6 +69,12 @@ class Art:
 
 
 @dataclass(frozen=True)
+class Trim:
+    silence_threshold_db: float  # level below this (dBFS) counts as silence (Phase 3)
+    min_silence_sec: float       # shortest silence run worth trimming
+
+
+@dataclass(frozen=True)
 class Config:
     paths: Paths
     download: Download
@@ -79,6 +85,7 @@ class Config:
     device: Device
     loudness: Loudness
     art: Art
+    trim: Trim
 
 
 def from_dict(data: dict) -> Config:
@@ -92,6 +99,7 @@ def from_dict(data: dict) -> Config:
     dev = data.get("device", {})
     loud = data.get("loudness", {})
     art = data.get("art", {})
+    trim = data.get("trim", {})
 
     transcode = dl.get("transcode", "native")
     if transcode not in ("native", "mp3"):
@@ -131,6 +139,10 @@ def from_dict(data: dict) -> Config:
                 "user_agent",
                 "Cadence/0.1 ( https://github.com/plinkplink/cadence )",
             ),
+        ),
+        trim=Trim(
+            silence_threshold_db=float(trim.get("silence_threshold_db", -50)),
+            min_silence_sec=float(trim.get("min_silence_sec", 0.5)),
         ),
     )
 
