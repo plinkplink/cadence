@@ -5,6 +5,34 @@ this file is the running log of "done / deferred / gotchas". Newest at top.
 
 ## State
 
+- **Phase 3 (editing & ingestion): COMPLETE, gates (a) + (b) green.** Three features, all
+  routed through the existing seams/patterns (no schema change — the frozen §6 trim columns
+  were waiting for this):
+  - **Auto-silence-trim** ([pipeline.py](src/cadence/pipeline.py) `detect_silence_trim`):
+    ffmpeg **`silencedetect`** (measure-only, NOT `silenceremove`) parses leading/trailing
+    silence into a `(trim_start_sec, trim_end_sec)` play window stored on the row. Runs in
+    the Phase 2 idle-drain enrichment tier (tag-independent / order-free, alongside
+    loudness+BPM). Like loudness, it **measures only** — the actual cut is baked into the
+    device copy at Phase 4 export, keeping the library a pristine native bitstream.
+  - **Manual trim** ([app.py](src/cadence/app.py) `POST /tracks/{id}/trim`): the Phase 3
+    *data* path (the dashboard *UI* is Phase 4, per §8). Validates `0 <= start < end`,
+    overrides the auto value, 404s an unknown id.
+  - **Playlist ingestion** ([pipeline.py](src/cadence/pipeline.py) `expand_playlist` +
+    [app.py](src/cadence/app.py) `POST /enqueue_playlist`): `yt-dlp --flat-playlist` lists
+    entries (metadata-only, no downloads), each rendered as a canonical watch URL and pushed
+    through the **single `enqueue()` path** (§11 invariant) — playlist ingest is literally
+    the spine looped over N urls. A sync endpoint, so the blocking expand runs in FastAPI's
+    threadpool, never the event loop.
+  - **Gate (a): GREEN.** New [tests/test_editing.py](tests/test_editing.py) (7 tests) runs
+    **real ffmpeg silencedetect** on synthesized silence|tone|silence WAVs (asserts the
+    detected window), drives a `ready` track to populated+idempotent trim columns, and
+    exercises both new endpoints (real `enqueue`, mocked `expand_playlist`). Full suite:
+    **32 passed / 3 smoke deselected** (`uv run pytest`).
+  - **Gate (b): GREEN.** Re-ran on the box this session: `test_real_enrichment_end_to_end`
+    now also asserts concrete `trim_start/end_sec` on the all-real worker (real Rick Astley
+    download → loudness/BPM/Ollama tags/art/dedup + **real silence detection**, 1 passed in
+    ~69s), and a new `test_real_playlist_expand` expands a live public playlist to ≥2 watch
+    URLs (1 passed in ~2s). Run with `uv run pytest -m smoke`.
 - **Phase 2 (processors) deferred features — album art + dedup: COMPLETE, gate (a) green.**
   Both now run in the same idle-drain enrichment tier, gated on clean tags (§8 mini-DAG):
   - **Album art** ([art.py](src/cadence/art.py)): `fetch_art` resolves a real cover via
@@ -49,6 +77,30 @@ this file is the running log of "done / deferred / gotchas". Newest at top.
 - Helper runs via `uv run cadence` on this box (Debian, LAN `192.168.50.112:8765`).
   systemd units are in `deploy/` but not yet installed (still launched by hand).
 
+## Decisions locked this session (Phase 3 editing & ingestion)
+
+- **Auto-silence-trim is measure-only**, mirroring the locked loudness decision: store the
+  trim *points*, bake the cut at Phase 4 export. So we use `silencedetect` (reports
+  intervals on stderr) instead of the spec's literal `silenceremove` (which would rewrite
+  the audio and lose the pristine native bitstream). The §2/§11 "library is a pristine copy"
+  philosophy wins over the literal spec word.
+- **`trim_start_sec IS NULL` is the auto-trim done-flag** — the §6 column doubles as the
+  flag, exactly like dedup's `fingerprint IS NULL`. No new column (schema frozen). After
+  detection BOTH bounds are always concrete (start=0.0 if no leading silence, end=duration
+  if no trailing), so a silence-free clip yields `[0.0, duration]` = an effective no-op
+  window, and the flag check is unambiguous.
+- **A manual trim wins over auto, permanently.** Because the done-flag is `trim_start_sec IS
+  NULL`, once *either* auto-detect or the `POST /tracks/{id}/trim` endpoint writes a value,
+  auto never re-runs and never clobbers a user edit. The endpoint is the Phase 3 *data*
+  deliverable; the dashboard *UI* that calls it is Phase 4 (§8).
+- **Playlist expansion routes through the one enqueue path.** `/enqueue_playlist` expands
+  then calls the same `enqueue()` function per video (not a second DB-insert path), honoring
+  the §11 invariant. Kept it a **separate endpoint** from `/enqueue` so the fast single-video
+  button path (ViolentMonkey) never pays the expand's network cost; a watch-URL with a
+  `&list=` is still treated as one video (extract_youtube_id grabs `v=`).
+- **New `[trim]` config section** (`silence_threshold_db = -50`, `min_silence_sec = 0.5`),
+  both defaulted so existing configs still load — same additive pattern as Phase 2's `[art]`.
+
 ## Decisions locked this session (album art + dedup)
 
 - **Dedup demotes the later copy to `status='duplicate'` — a NEW lifecycle value beyond the
@@ -91,6 +143,32 @@ this file is the running log of "done / deferred / gotchas". Newest at top.
       Options when it matters: flip `[download].transcode = "mp3"` in `config.toml` and
       reprocess (schema's `audio_format` already accounts for it), or rely on the planned
       Shokz-style upgrade. This is spec §2 behavior, just flagged concretely here.
+
+## Gotchas learned this session (Phase 3)
+
+- **`silencedetect` needs the file's duration to classify "trailing".** ffmpeg emits a
+  paired `silence_end` at EOF, so a trailing silence looks like any other interval — we pass
+  in `duration_sec` (already on the row from probe) and treat an interval whose end is within
+  `_EDGE_EPS_S` (0.25s) of the duration as trailing. Leading = interval starting within the
+  same epsilon of 0. A dangling `silence_start` with no paired end is also treated as
+  trailing (defensive).
+- **`detect_silence_trim` is the only Phase 3 step that touches `duration_sec`** — the worker
+  guards `row["duration_sec"] is not None` before running it (a `ready` track always has it,
+  but skip-not-crash if some retrofit row doesn't).
+- **FastAPI runs sync (`def`) path operations in a threadpool**, which is why
+  `/enqueue_playlist` can call the blocking `yt-dlp` expand directly without an `async`
+  offload and without blocking the event loop. The existing `/enqueue` is sync for the same
+  reason. (If either is ever converted to `async def`, the subprocess call must move to a
+  threadpool/executor.)
+- **The Phase 3 gate (a) synthesizes its own silence fixtures** (numpy+soundfile, like the
+  Phase 2 click-train test) — silence|tone|silence WAVs — rather than committing a padded
+  audio file. The committed `sample.opus` is essentially silence-free, so it only exercises
+  the `[0.0, duration]` no-op path; the synthesized clips prove real leading/trailing
+  detection.
+- **`PLAYLIST_SMOKE_URL` in [tests/test_smoke.py](tests/test_smoke.py) is a live public
+  playlist** — if YouTube ever 404s it the gate-(b) ingestion test fails; swap in any stable
+  public playlist with several videos. Expansion is metadata-only so it's fast and downloads
+  nothing.
 
 ## Gotchas learned this session (album art + dedup)
 

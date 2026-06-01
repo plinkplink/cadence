@@ -8,10 +8,18 @@ running the **Phase 1 spine**: enqueue → download → probe → `ready`.
 
 ## Status
 
-**Phase 1 (spine) — complete and gated green.** API enqueue path, single serial worker
-thread, the frozen §6 SQLite schema, ViolentMonkey button, and systemd units. Phases 2–4
-(loudness/BPM/LLM tags/art/dedup, editing, dashboard/playlist-monitor/device-sync) are not
-yet built; the schema already reserves every column they need.
+**Phases 1–3 — complete and gated green.**
+- **Phase 1 (spine):** API enqueue path, single serial worker thread, the frozen §6 SQLite
+  schema, ViolentMonkey button, systemd units.
+- **Phase 2 (processors):** an idle-drain enrichment tier over `ready` tracks — loudness
+  measure, BPM, LLM tag cleanup, album art, content dedup.
+- **Phase 3 (editing & ingestion):** auto-silence-trim detection (measured into
+  `trim_start/end_sec`, applied at Phase 4 export), a manual-trim endpoint
+  (`POST /tracks/{id}/trim`), and playlist ingestion (`POST /enqueue_playlist` expands a
+  playlist and enqueues every video through the one enqueue path).
+
+Phase 4 (dashboard, playlist monitoring, udev device sync) is not yet built; the frozen
+schema already reserves every column it needs.
 
 ## Setup (Debian server)
 

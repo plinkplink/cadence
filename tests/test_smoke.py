@@ -26,6 +26,11 @@ SMOKE_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 # artist/title to extract (a non-music clip legitimately yields a null artist).
 MUSIC_SMOKE_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
+# A public playlist for the Phase 3 ingestion gate. Expansion is metadata-only
+# (--flat-playlist), so this is fast and doesn't download anything. UPDATE this if YouTube
+# ever 404s it — any stable public playlist with several videos works.
+PLAYLIST_SMOKE_URL = "https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"
+
 
 @pytest.mark.smoke
 def test_real_download_to_ready(db, cfg):
@@ -64,3 +69,14 @@ def test_real_enrichment_end_to_end(db, cfg):
     # deferred-feature additions: real cover (MB/CAA or YouTube thumbnail) + dedup key
     assert row["art_done"] == 1
     assert row["fingerprint"]
+    # Phase 3: auto-silence-trim stored concrete bounds (measure-only; cut at Phase 4 export)
+    assert row["trim_start_sec"] is not None and row["trim_end_sec"] is not None
+    assert 0.0 <= row["trim_start_sec"] < row["trim_end_sec"]
+
+
+@pytest.mark.smoke
+def test_real_playlist_expand(cfg):
+    """Phase 3 gate (b): a real playlist URL expands to multiple video watch-URLs."""
+    urls = pipeline.expand_playlist(PLAYLIST_SMOKE_URL, cfg)
+    assert len(urls) >= 2
+    assert all("watch?v=" in u for u in urls)
