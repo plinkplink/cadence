@@ -24,8 +24,10 @@ class PipelineError(Exception):
 
 @dataclass
 class DownloadResult:
-    path: Path           # /library/{youtube_id}.{ext}
-    raw_title: str       # original YouTube title (the "sewage")
+    path: Path                    # /library/{youtube_id}.{ext}
+    raw_title: str                # original YouTube title (the "sewage")
+    channel: str | None = None    # uploading channel/uploader — the librarian's artist hint
+                                  # and the fallback artist when tag cleanup can't parse a name
 
 
 @dataclass
@@ -86,8 +88,8 @@ def download(youtube_id: str, url: str, dest_dir: Path, cfg: Config) -> Download
     _run(cmd, timeout=900)
 
     audio = _find_audio_file(dest_dir, youtube_id)
-    raw_title = _read_title(dest_dir / f"{youtube_id}.info.json", fallback=youtube_id)
-    return DownloadResult(path=audio, raw_title=raw_title)
+    raw_title, channel = _read_info(dest_dir / f"{youtube_id}.info.json", fallback=youtube_id)
+    return DownloadResult(path=audio, raw_title=raw_title, channel=channel)
 
 
 def _find_audio_file(dest_dir: Path, youtube_id: str) -> Path:
@@ -99,15 +101,38 @@ def _find_audio_file(dest_dir: Path, youtube_id: str) -> Path:
     return candidates[0]
 
 
-def _read_title(info_json: Path, *, fallback: str) -> str:
+def _read_info(info_json: Path, *, fallback: str) -> tuple[str, str | None]:
+    """Read `(raw_title, channel)` from the yt-dlp info.json, then delete it.
+
+    The channel/uploader is captured here because this is the only point it's available — the
+    info.json is deleted right after (derived; don't litter the library), and the channel is
+    needed much later at enrichment (librarian hint + fallback artist), so the worker persists
+    it on the row. Returns `(fallback, None)` if the sidecar is missing/unreadable.
+    """
     try:
         with open(info_json, "rb") as f:
             meta = json.load(f)
-        title = meta.get("title")
-        info_json.unlink(missing_ok=True)  # derived; don't litter the library
-        return title or fallback
+        title = meta.get("title") or fallback
+        channel = _pick_channel(meta)
+        info_json.unlink(missing_ok=True)
+        return title, channel
     except (OSError, json.JSONDecodeError):
-        return fallback
+        return fallback, None
+
+
+def _pick_channel(meta: dict) -> str | None:
+    """Best channel/uploader name from yt-dlp metadata, with YouTube-Music noise stripped."""
+    return _strip_topic(meta.get("channel") or meta.get("uploader"))
+
+
+def _strip_topic(name: str | None) -> str | None:
+    """Drop the ' - Topic' suffix YouTube auto-generates for its Music artist channels."""
+    if not name:
+        return None
+    name = name.strip()
+    if name.endswith(" - Topic"):
+        name = name[: -len(" - Topic")].strip()
+    return name or None
 
 
 def probe(path: Path) -> AudioFacts:

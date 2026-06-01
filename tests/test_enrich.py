@@ -38,26 +38,26 @@ def _fake_fetch_art(youtube_id, artist, title, cfg):
 
 # ---- test helpers ------------------------------------------------------------
 
-def _fake_download(fixture_audio: Path):
+def _fake_download(fixture_audio: Path, channel: str | None = None):
     """Stand in for yt-dlp: drop the fixture as {youtube_id}.opus with a raw, dirty title."""
     def _download(youtube_id, url, dest_dir, cfg):
         dest = Path(dest_dir) / f"{youtube_id}.opus"
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(fixture_audio, dest)
-        return DownloadResult(path=dest, raw_title=RAW_TITLE)
+        return DownloadResult(path=dest, raw_title=RAW_TITLE, channel=channel)
     return _download
 
 
-def _fake_clean_tags(raw_title, cfg):
+def _fake_clean_tags(raw_title, cfg, channel=None):
     return CLEAN
 
 
 def _worker(db, cfg, fixture_audio, *, clean_tags_fn=_fake_clean_tags,
-            fetch_art_fn=_fake_fetch_art) -> Worker:
+            fetch_art_fn=_fake_fetch_art, channel: str | None = None) -> Worker:
     """A worker with real DSP seams but mocked (offline) network: LLM librarian + art fetch."""
     return Worker(
         db, cfg,
-        download=_fake_download(fixture_audio),
+        download=_fake_download(fixture_audio, channel=channel),
         probe=pipeline.probe,
         measure_loudness=pipeline.measure_loudness,
         detect_bpm=pipeline.detect_bpm,
@@ -122,7 +122,7 @@ def test_enrichment_is_idempotent(db, cfg, fixture_audio):
 # ---- fault isolation: a failing processor doesn't block the others ----------
 
 def test_enrichment_fault_isolation(db, cfg, fixture_audio):
-    def _boom(raw_title, cfg):
+    def _boom(raw_title, cfg, channel=None):
         raise LLMError("ollama unreachable")
 
     worker = _worker(db, cfg, fixture_audio, clean_tags_fn=_boom)
@@ -142,27 +142,50 @@ def test_enrichment_fault_isolation(db, cfg, fixture_audio):
     assert worker.process_one() is False
 
 
-def test_unfixable_tags_fall_back_and_settle(db, cfg, fixture_audio):
-    """A deterministic TagValidationError must NOT re-queue forever (it would hammer the LLM
-    every idle pass and starve later tracks). The worker gives up with placeholder tags,
-    flips tags_cleaned=1, and the track leaves the enrichment queue."""
-    def _unfixable(raw_title, cfg):
-        raise TagValidationError("model returned null artist after 3 attempts")
+def _unfixable(raw_title, cfg, channel=None):
+    raise TagValidationError("model returned null artist after 3 attempts")
 
-    worker = _worker(db, cfg, fixture_audio, clean_tags_fn=_unfixable)
+
+def test_unfixable_tags_fall_back_to_channel_and_settle(db, cfg, fixture_audio):
+    """A deterministic TagValidationError must NOT re-queue forever (it would hammer the LLM
+    every idle pass and starve later tracks). The worker gives up with the channel as artist,
+    flips tags_cleaned=1, and the track leaves the enrichment queue."""
+    worker = _worker(db, cfg, fixture_audio, clean_tags_fn=_unfixable, channel="Rick Astley")
     result = enqueue(db, RICK)
     _drain(worker)   # would never settle if the failure re-queued forever
 
     row = db.conn().execute("SELECT * FROM tracks WHERE id = ?", (result["id"],)).fetchone()
     assert row["status"] == "ready"
     assert row["tags_cleaned"] == 1                 # give-up is recorded as done, not retried
-    assert row["artist"] == "Unknown Artist"        # placeholder, not invented
+    assert row["artist"] == "Rick Astley"           # the channel, not "Unknown Artist"
     assert row["title"] == RAW_TITLE                # fall back to the raw title verbatim
     assert row["art_done"] == 1                     # downstream art/dedup still proceed
     assert row["fingerprint"]
     # and it's truly settled — no work left, no LLM re-hammering
     assert worker._claim_enrichable() is None
     assert worker.process_one() is False
+
+
+def test_unfixable_tags_without_channel_use_unknown_artist(db, cfg, fixture_audio):
+    """No channel captured (older track / missing metadata) → the literal placeholder."""
+    worker = _worker(db, cfg, fixture_audio, clean_tags_fn=_unfixable, channel=None)
+    result = enqueue(db, RICK)
+    _drain(worker)
+
+    row = db.conn().execute("SELECT * FROM tracks WHERE id = ?", (result["id"],)).fetchone()
+    assert row["tags_cleaned"] == 1
+    assert row["artist"] == "Unknown Artist"
+
+
+def test_successful_clean_does_not_leak_channel(db, cfg, fixture_audio):
+    """When cleanup succeeds, the cleaned artist wins — the channel hint never overrides it."""
+    worker = _worker(db, cfg, fixture_audio, channel="SomeVEVOChannel")  # default fake = CLEAN
+    enqueue(db, RICK)
+    _drain(worker)
+
+    row = db.conn().execute("SELECT artist FROM tracks WHERE youtube_id = ?",
+                            ("dQw4w9WgXcQ",)).fetchone()
+    assert row["artist"] == "Rick Astley"           # CLEAN.artist, not the channel
 
 
 # ---- LLM librarian: structured-output validate-and-retry (never regex) ------
@@ -214,6 +237,49 @@ def test_clean_tags_transport_error_stays_plain_llmerror(cfg):
     with pytest.raises(LLMError) as exc:
         clean_tags("raw", cfg, chat=chat, retries=2)
     assert not isinstance(exc.value, TagValidationError)
+
+
+def test_clean_tags_passes_channel_hint_into_prompt(cfg):
+    # The channel reaches the model as a hint so it can resolve the artist from a bare title.
+    seen = {}
+
+    def chat(messages, cfg):
+        seen["user"] = messages[-1]["content"]
+        return '{"artist":"Ratatat","title":"Neckbrace","album":null,"year":null}'
+
+    tags = clean_tags("NECKBRACE", cfg, chat=chat, channel="Ratatat")
+    assert tags.artist == "Ratatat"
+    assert "Ratatat" in seen["user"]          # the hint was actually sent
+    assert "NECKBRACE" in seen["user"]
+
+
+def test_clean_tags_without_channel_omits_hint(cfg):
+    seen = {}
+
+    def chat(messages, cfg):
+        seen["user"] = messages[-1]["content"]
+        return '{"artist":"A","title":"T","album":null,"year":null}'
+
+    clean_tags("A - T", cfg, chat=chat)       # no channel
+    assert "channel" not in seen["user"].lower()
+
+
+# ---- pipeline: channel extraction from yt-dlp metadata ----------------------
+
+def test_pick_channel_prefers_channel_then_uploader():
+    assert pipeline._pick_channel({"channel": "Ratatat", "uploader": "x"}) == "Ratatat"
+    assert pipeline._pick_channel({"uploader": "Fallback Chan"}) == "Fallback Chan"
+    assert pipeline._pick_channel({}) is None
+
+
+def test_strip_topic_suffix():
+    # YouTube-Music auto-channels are "<Artist> - Topic"; the suffix must go.
+    assert pipeline._strip_topic("Daft Punk - Topic") == "Daft Punk"
+    assert pipeline._strip_topic("Ratatat") == "Ratatat"
+    assert pipeline._strip_topic(None) is None
+    assert pipeline._strip_topic("") is None
+    assert pipeline._strip_topic("   ") is None
+    assert pipeline._pick_channel({"channel": "Daft Punk - Topic"}) == "Daft Punk"
 
 
 # ---- tag embedding dispatches on container (opus / m4a / mp3) ---------------

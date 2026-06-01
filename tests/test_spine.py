@@ -27,7 +27,7 @@ from cadence.worker import Worker
 _FAKE_ENRICH = dict(
     measure_loudness=lambda path, cfg: -16.0,
     detect_bpm=lambda path: 120.0,
-    clean_tags=lambda raw_title, cfg: TagSet(artist="A", title="T"),
+    clean_tags=lambda raw_title, cfg, channel=None: TagSet(artist="A", title="T"),
     write_tags=lambda path, tags: None,
 )
 
@@ -166,3 +166,32 @@ def test_enqueue_endpoint_and_health(cfg):
 
         bad = client.post("/enqueue", json={"url": "https://example.com/nope"})
         assert bad.status_code == 400
+
+
+def test_init_migrates_pre_channel_db(tmp_path):
+    """An existing DB created before the `channel` column gains it on init() (idempotent ALTER),
+    without disturbing existing rows — the frozen-spine forward-migration path."""
+    import sqlite3
+    from cadence.db import Database
+
+    db_path = tmp_path / "old.db"
+    # A pre-`channel` tracks table with one row already in it.
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "CREATE TABLE tracks (id INTEGER PRIMARY KEY AUTOINCREMENT, youtube_id TEXT NOT NULL "
+        "UNIQUE, source_url TEXT NOT NULL, raw_title TEXT NOT NULL, artist TEXT, "
+        "status TEXT NOT NULL DEFAULT 'ready', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    )
+    con.execute("INSERT INTO tracks (youtube_id, source_url, raw_title, created_at, updated_at) "
+                "VALUES ('oldvid12345','u','t','x','x')")
+    con.commit()
+    con.close()
+
+    db = Database(db_path)
+    db.init()                                   # should ALTER in `channel`
+    cols = {r["name"] for r in db.conn().execute("PRAGMA table_info(tracks)")}
+    assert "channel" in cols
+    row = db.conn().execute("SELECT channel FROM tracks WHERE youtube_id='oldvid12345'").fetchone()
+    assert row["channel"] is None               # existing row preserved, new column NULL
+
+    db.init()                                   # idempotent — second run must not raise

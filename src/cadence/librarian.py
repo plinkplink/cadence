@@ -55,8 +55,15 @@ _SYSTEM = (
 )
 
 
-def _user_prompt(raw_title: str) -> str:
-    return f"Raw YouTube title:\n{raw_title}\n\nReturn the JSON object."
+def _user_prompt(raw_title: str, channel: str | None = None) -> str:
+    lines = [f"Raw YouTube title:\n{raw_title}"]
+    if channel:
+        lines.append(
+            f"Uploading channel (a HINT for the artist — often the artist, but may be noise "
+            f'like a label or "<Artist> - Topic"; ignore it if it does not fit): {channel}'
+        )
+    lines.append("Return the JSON object.")
+    return "\n\n".join(lines)
 
 
 def clean_tags(
@@ -65,12 +72,13 @@ def clean_tags(
     *,
     chat: ChatFn | None = None,
     retries: int = 2,
+    channel: str | None = None,
 ) -> TagSet:
-    """raw_title -> validated TagSet via the LLM, retrying on schema-validation failure."""
+    """raw_title (+ optional channel hint) -> validated TagSet via the LLM, retrying on failure."""
     chat = chat or _ollama_chat
     messages = [
         {"role": "system", "content": _SYSTEM},
-        {"role": "user", "content": _user_prompt(raw_title)},
+        {"role": "user", "content": _user_prompt(raw_title, channel)},
     ]
 
     last_err: Exception | None = None
