@@ -232,9 +232,14 @@ the player's job.
   `loudness_lufs` stays the dashboard's displayed measurement. (Flag if you'd rather bake the
   exact stored→target gain — would need the other 3 measured params for true linear mode, which
   we don't store.)
-- **Sync is reconcile, not append, and idempotent by filename** (present ⇒ already baked, skip).
-  Tradeoff: a *post-sync* manual trim/tag edit won't re-bake until the old file is removed
-  (delete it on the device, or a future "force re-sync" flag). Accepted for v1.
+- **Sync is reconcile, not append, and idempotent by filename** (present ⇒ already baked, skip)
+  — **with auto re-bake on edit (RESOLVED, branch `phase4-sync-rebake`).** The old tradeoff (a
+  *post-sync* trim/tag/art edit was masked by filename-idempotency until you deleted the device
+  file) is gone: `sync_to_device` now re-exports a present file when the row's `updated_at` is
+  newer than the device file's mtime (`sync._is_stale`, with a 2 s epsilon for FAT32's 2-second
+  mtime granularity). `select_tracks` carries `updated_at`; `SyncResult` gained a `rebaked` list.
+  So edit a trim → Sync now → the player file updates, no manual deletion. Unchanged files still
+  skip (no wasted re-encode).
 - **New `[device]` keys** `label`/`mount_point`/`format`, all defaulted (additive pattern). Also
   **`size_cap_gb` is now a float** (was int) so fractional caps are expressible (and testable).
 

@@ -182,6 +182,31 @@ def test_sync_copies_then_is_idempotent(db, cfg, tmp_path):
     assert r2.skipped == ["Daft Punk - Around the World.mp3"]
 
 
+def test_sync_rebakes_track_edited_after_export(db, cfg, tmp_path):
+    # A post-sync trim/tag/art edit (bumps updated_at) must re-bake the device copy on the next
+    # sync, instead of being masked by filename-idempotency.
+    tid = _insert_ready(db, youtube_id="editedaaaaa", filepath=_stub_library_file(tmp_path, "e.opus"),
+                        created_at="2026-01-01", artist="A", title="B")
+    dest = tmp_path / "device"
+    cap = _device_cfg(cfg, size_cap_gb=60)
+    written: list[str] = []
+    sync.sync_to_device(db, cap, dest, export=_fake_export(written))
+    assert written == ["A - B.mp3"]
+
+    # Unedited → next sync skips (no re-encode).
+    written.clear()
+    r = sync.sync_to_device(db, cap, dest, export=_fake_export(written))
+    assert r.skipped == ["A - B.mp3"] and r.rebaked == [] and written == []
+
+    # Edit: updated_at jumps past the device file's mtime → re-bake (overwrite).
+    db.conn().execute("UPDATE tracks SET updated_at='2099-01-01T00:00:00+00:00' WHERE id=?", (tid,))
+    db.conn().commit()
+    written.clear()
+    r = sync.sync_to_device(db, cap, dest, export=_fake_export(written))
+    assert r.rebaked == ["A - B.mp3"]
+    assert r.skipped == [] and written == ["A - B.mp3"]
+
+
 def test_sync_deletes_files_for_removed_tracks(db, cfg, tmp_path):
     tid = _insert_ready(db, youtube_id="goneaaaaaaa", filepath=_stub_library_file(tmp_path, "g.opus"),
                         created_at="2026-01-01", artist="A", title="B")
