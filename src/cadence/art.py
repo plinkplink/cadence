@@ -113,6 +113,67 @@ def _http_get(url: str, *, headers: dict | None = None, params: dict | None = No
         return None
 
 
+# --- extraction (serve the embedded cover to the dashboard) ------------------
+
+
+def extract_art(path) -> tuple[bytes, str] | None:
+    """Return `(image_bytes, mime)` of the embedded front cover, or None if there is none.
+
+    The inverse of `embed_art`, dispatched on container (opus/ogg, m4a/mp4, mp3). Best-effort:
+    any mutagen/parse error is swallowed to None so the art endpoint just 404s rather than 500s.
+    """
+    path = Path(path)
+    suffix = path.suffix.lower()
+    try:
+        if suffix in (".opus", ".ogg"):
+            return _extract_ogg(path)
+        if suffix in (".m4a", ".mp4", ".aac"):
+            return _extract_mp4(path)
+        if suffix == ".mp3":
+            return _extract_mp3(path)
+    except Exception as e:  # mutagen raises a zoo of backend-specific errors
+        log.debug("art extraction failed for %s: %s", path, e)
+    return None
+
+
+def _extract_ogg(path: Path) -> tuple[bytes, str] | None:
+    from mutagen.flac import Picture
+    from mutagen.oggopus import OggOpus
+    from mutagen.oggvorbis import OggVorbis
+
+    audio = OggOpus(str(path)) if path.suffix.lower() == ".opus" else OggVorbis(str(path))
+    encoded = audio.get("metadata_block_picture")
+    if not encoded:
+        return None
+    pic = Picture(base64.b64decode(encoded[0]))
+    return bytes(pic.data), (pic.mime or "image/jpeg")
+
+
+def _extract_mp4(path: Path) -> tuple[bytes, str] | None:
+    from mutagen.mp4 import MP4, MP4Cover
+
+    audio = MP4(str(path))
+    covers = (audio.tags or {}).get("covr")
+    if not covers:
+        return None
+    cover = covers[0]
+    mime = "image/png" if cover.imageformat == MP4Cover.FORMAT_PNG else "image/jpeg"
+    return bytes(cover), mime
+
+
+def _extract_mp3(path: Path) -> tuple[bytes, str] | None:
+    from mutagen.id3 import ID3
+
+    try:
+        tags = ID3(str(path))
+    except Exception:
+        return None
+    frames = tags.getall("APIC")
+    if not frames:
+        return None
+    return bytes(frames[0].data), (frames[0].mime or "image/jpeg")
+
+
 # --- embedding ---------------------------------------------------------------
 
 

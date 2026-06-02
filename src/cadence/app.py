@@ -8,17 +8,18 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import pipeline, playlist
+from . import art, pipeline, playlist, sync
 from .config import Config, load_config
 from .db import Database, get_setting, set_setting
 from .enqueue import enqueue
@@ -26,7 +27,14 @@ from .pipeline import PipelineError
 from .worker import LIBRARIAN_PROMPT_KEY, Worker
 from .librarian import _SYSTEM as DEFAULT_LIBRARIAN_PROMPT
 
+# Statuses where the worker may be touching the file/row right now — refuse delete to avoid a race.
+_IN_FLIGHT = ("queued", "downloading", "downloaded", "processing")
+# Serve the native library file with a browser-playable MIME so the trim-editor preview works.
+_AUDIO_MIME = {".opus": "audio/ogg", ".ogg": "audio/ogg", ".webm": "audio/webm",
+               ".m4a": "audio/mp4", ".mp4": "audio/mp4", ".aac": "audio/aac", ".mp3": "audio/mpeg"}
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+log = logging.getLogger("cadence.app")
 
 _STATIC_DIR = Path(__file__).parent / "static"
 
@@ -44,6 +52,40 @@ _ORDER_BY = {  # whitelist — never interpolate a user-supplied ORDER BY
     "bpm": "bpm IS NULL, bpm ASC, id DESC",
     "artist": "artist IS NULL, artist COLLATE NOCASE ASC, title COLLATE NOCASE ASC",
 }
+
+
+def _stat_bytes(filepath: str | None) -> int | None:
+    """On-disk size of a library file, or None if it's absent/unset (derived, not stored)."""
+    if not filepath:
+        return None
+    try:
+        return os.path.getsize(filepath)
+    except OSError:
+        return None
+
+
+def _with_size(track: dict) -> dict:
+    """Swap the internal `filepath` for the derived `library_bytes` the UI shows."""
+    track["library_bytes"] = _stat_bytes(track.pop("filepath", None))
+    return track
+
+
+def _remove_archive_line(archive: Path, youtube_id: str) -> None:
+    """Drop a video's `--download-archive` line so a hard-deleted track can be re-fetched.
+
+    yt-dlp records one `<extractor> <id>` line per archived video; we strip any line whose last
+    token is this youtube_id. Best-effort: a missing/unreadable archive is simply left alone.
+    """
+    try:
+        lines = Path(archive).read_text(encoding="utf-8").splitlines(keepends=True)
+    except OSError:
+        return
+    kept = [ln for ln in lines if ln.split()[-1:] != [youtube_id]]
+    if len(kept) != len(lines):
+        try:
+            Path(archive).write_text("".join(kept), encoding="utf-8")
+        except OSError as e:
+            log.warning("could not rewrite archive %s: %s", archive, e)
 
 
 class EnqueueRequest(BaseModel):
@@ -195,22 +237,120 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
 
         conn = db.conn()
         total = conn.execute(f"SELECT COUNT(*) AS n FROM tracks{clause}", params).fetchone()["n"]
-        cols = ", ".join(_TRACK_COLUMNS)
+        cols = ", ".join(_TRACK_COLUMNS + ("filepath",))
         rows = conn.execute(
             f"SELECT {cols} FROM tracks{clause} ORDER BY {order_sql} LIMIT ? OFFSET ?",
             (*params, limit, offset),
         ).fetchall()
-        return {"tracks": [dict(r) for r in rows], "total": total}
+        return {"tracks": [_with_size(dict(r)) for r in rows], "total": total}
 
     @app.get("/api/tracks/{track_id}")
     def get_track(track_id: int):
-        cols = ", ".join(_TRACK_COLUMNS)
+        cols = ", ".join(_TRACK_COLUMNS + ("filepath",))
         row = db.conn().execute(
             f"SELECT {cols} FROM tracks WHERE id = ?", (track_id,)
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail=f"no track with id {track_id}")
-        return dict(row)
+        return _with_size(dict(row))
+
+    @app.delete("/api/tracks/{track_id}")
+    def delete_track(track_id: int):
+        """Hard-delete a track: remove the DB row, the library file, and its archive line.
+
+        Discards that track's irreplaceable compute (cleaned tags/BPM/LUFS/trim) by design —
+        it's a user curation action. Removing the `--download-archive` line lets the same video
+        be re-fetched cleanly later. In-flight tracks are refused (409) so we never delete a file
+        the serial worker is mid-write on; the device copy drops at the next reconcile sync.
+        """
+        conn = db.conn()
+        row = conn.execute(
+            "SELECT status, filepath, youtube_id FROM tracks WHERE id = ?", (track_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"no track with id {track_id}")
+        if row["status"] in _IN_FLIGHT:
+            raise HTTPException(
+                status_code=409,
+                detail=f"track is {row['status']} (in flight); wait until it settles to delete",
+            )
+        if row["filepath"]:
+            try:
+                Path(row["filepath"]).unlink(missing_ok=True)
+            except OSError as e:
+                log.warning("could not delete library file %s: %s", row["filepath"], e)
+        _remove_archive_line(cfg.download.yt_dlp_archive, row["youtube_id"])
+        conn.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
+        conn.commit()
+        return {"deleted": track_id}
+
+    @app.get("/api/tracks/{track_id}/art")
+    def get_track_art(track_id: int):
+        """Serve the cover image embedded in the library file (404 when there is none)."""
+        row = db.conn().execute(
+            "SELECT filepath FROM tracks WHERE id = ?", (track_id,)
+        ).fetchone()
+        if row is None or not row["filepath"]:
+            raise HTTPException(status_code=404, detail="no such track / no file")
+        found = art.extract_art(row["filepath"])
+        if found is None:
+            raise HTTPException(status_code=404, detail="no embedded art")
+        image, mime = found
+        return Response(content=image, media_type=mime)
+
+    @app.post("/api/tracks/{track_id}/art")
+    async def set_track_art(track_id: int, request: Request):
+        """Replace the embedded cover with an uploaded image (raw bytes body; no multipart dep).
+
+        Sets `art_done=1` so the worker's auto art-fetch won't later overwrite the user's choice
+        — a deliberate, user-initiated exception to "the worker owns derived fields".
+        """
+        conn = db.conn()
+        row = conn.execute(
+            "SELECT filepath FROM tracks WHERE id = ?", (track_id,)
+        ).fetchone()
+        if row is None or not row["filepath"]:
+            raise HTTPException(status_code=404, detail="no such track / no file")
+        image = await request.body()
+        if not image:
+            raise HTTPException(status_code=400, detail="empty image body")
+        try:
+            art.embed_art(row["filepath"], image)
+        except PipelineError as e:
+            raise HTTPException(status_code=400, detail=f"could not embed art: {e}")
+        conn.execute(
+            "UPDATE tracks SET art_done = 1, updated_at = ? WHERE id = ?",
+            (datetime.now(timezone.utc).isoformat(), track_id),
+        )
+        conn.commit()
+        return {"ok": True, "bytes": len(image)}
+
+    @app.get("/api/tracks/{track_id}/audio")
+    def get_track_audio(track_id: int):
+        """Stream the native library file for in-dashboard preview (supports range/scrub)."""
+        row = db.conn().execute(
+            "SELECT filepath FROM tracks WHERE id = ?", (track_id,)
+        ).fetchone()
+        if row is None or not row["filepath"]:
+            raise HTTPException(status_code=404, detail="no such track / no file")
+        path = Path(row["filepath"])
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="library file missing")
+        mime = _AUDIO_MIME.get(path.suffix.lower(), "application/octet-stream")
+        return FileResponse(path, media_type=mime)
+
+    @app.get("/api/stats/storage")
+    def storage_summary():
+        """Library on-disk total, projected device usage, and the device cap (all bytes)."""
+        rows = db.conn().execute(
+            "SELECT filepath FROM tracks WHERE filepath IS NOT NULL"
+        ).fetchall()
+        library = sum(b for b in (_stat_bytes(r["filepath"]) for r in rows) if b)
+        return {
+            "library_bytes": library,
+            "device_projected_bytes": sync.projected_device_bytes(db, cfg),
+            "device_cap_bytes": int(cfg.device.size_cap_gb * 1_000_000_000),
+        }
 
     @app.get("/api/playlist/preview")
     def playlist_preview(

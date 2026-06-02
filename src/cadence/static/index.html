@@ -40,23 +40,34 @@
         </select>
         <input id="f-bpm-min" type="number" placeholder="BPM min" min="0">
         <input id="f-bpm-max" type="number" placeholder="BPM max" min="0">
-        <select id="f-order">
-          <option value="created_desc">newest</option>
-          <option value="bpm">BPM</option>
-          <option value="artist">artist</option>
-        </select>
         <button id="f-apply">Apply</button>
         <span id="lib-count" class="muted"></span>
+        <span class="spacer"></span>
+        <span id="storage" class="muted storage"></span>
+        <span class="view-toggle">
+          <button id="view-list" class="active" title="List view">≣</button>
+          <button id="view-grid" title="Grid view">▦</button>
+        </span>
       </div>
+
       <table id="lib-table">
         <thead>
           <tr>
-            <th>Artist</th><th>Title</th><th>BPM</th><th>LUFS</th>
-            <th>Dur</th><th>Fmt</th><th>Status</th><th>Trim</th>
+            <th data-sort="artist">Artist</th>
+            <th data-sort="title">Title</th>
+            <th data-sort="bpm" class="num">BPM</th>
+            <th data-sort="loudness_lufs" class="num">LUFS</th>
+            <th data-sort="duration_sec" class="num">Dur</th>
+            <th data-sort="library_bytes" class="num">Size</th>
+            <th data-sort="audio_format">Fmt</th>
+            <th data-sort="status">Status</th>
+            <th>Edit</th>
           </tr>
         </thead>
         <tbody></tbody>
       </table>
+
+      <div id="lib-grid" class="grid hidden"></div>
     </section>
 
     <!-- Playlist builder -->
@@ -95,20 +106,46 @@
 
   <div id="toast"></div>
 
-  <!-- Trim modal -->
-  <div id="trim-modal" class="modal hidden">
-    <div class="modal-box">
-      <h3>Trim track</h3>
-      <p id="trim-track" class="muted"></p>
-      <label>start (s) <input id="trim-start" type="number" step="0.01" min="0"></label>
-      <label>end (s) <input id="trim-end" type="number" step="0.01" min="0"></label>
-      <p id="trim-dur" class="muted"></p>
-      <div>
-        <button id="trim-save">Save</button>
-        <button id="trim-cancel" class="secondary">Cancel</button>
-        <span id="trim-err" class="err"></span>
+  <!-- Combined editor modal: cover art + audio preview + trim -->
+  <div id="edit-modal" class="modal hidden">
+    <div class="modal-box edit-box">
+      <h3 id="edit-track">Edit track</h3>
+      <div class="edit-grid">
+        <div class="edit-cover">
+          <img id="edit-art" alt="cover" src="">
+          <label class="filebtn">Replace cover…
+            <input id="edit-art-file" type="file" accept="image/*" hidden>
+          </label>
+        </div>
+        <div class="edit-controls">
+          <audio id="edit-audio" controls preload="none"></audio>
+          <p class="muted">Listen, then snap the trim to the player position.</p>
+          <label>start (s)
+            <span>
+              <input id="trim-start" type="number" step="0.01" min="0">
+              <button id="trim-start-here" class="secondary" title="set to player position">⤓ here</button>
+            </span>
+          </label>
+          <label>end (s)
+            <span>
+              <input id="trim-end" type="number" step="0.01" min="0">
+              <button id="trim-end-here" class="secondary" title="set to player position">⤓ here</button>
+            </span>
+          </label>
+          <p id="trim-dur" class="muted"></p>
+          <div>
+            <button id="trim-save">Save trim</button>
+            <button id="edit-cancel" class="secondary">Close</button>
+            <span id="trim-err" class="err"></span>
+          </div>
+        </div>
       </div>
     </div>
+  </div>
+
+  <!-- Cover lightbox (row/card click) -->
+  <div id="lightbox" class="modal hidden">
+    <img id="lightbox-img" alt="cover" src="">
   </div>
 
   <script src="/static/app.js"></script>

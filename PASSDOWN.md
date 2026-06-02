@@ -51,6 +51,33 @@ deselected** (was 52). Cross-cutting notes for the next session:
 - **Remaining Phase 4:** only **playlist monitoring** (the timer diffing enabled playlists vs
   archive, re-enqueuing the delta via `/enqueue_playlist`) — a separate, smaller follow-up.
 
+### Dashboard Library UI follow-up (branch `phase4-dashboard-ui`, suite 78 pass)
+A second pass on the Library page (user-requested polish). New backend surface, all additive:
+- **`DELETE /api/tracks/{id}`** — hard delete: removes the **row + library file + archive.txt
+  line** (`_remove_archive_line` strips the matching `youtube <id>` so it's re-fetchable). In-flight
+  statuses (`queued`/`downloading`/`downloaded`/`processing`) are refused **409** to avoid racing
+  the serial worker mid-write; device copy drops at the next reconcile sync. This is the
+  dashboard's **first destructive `tracks` write** — the read-only-except-trim rule now has a
+  documented delete exception.
+- **Cover art is served FROM the embedded file** — new `art.extract_art(path) -> (bytes, mime)`
+  (inverse of `embed_art`, per-container). `GET /api/tracks/{id}/art` serves it (404 if none);
+  `POST .../art` embeds an uploaded image (**raw request body, no `python-multipart` dep**) and
+  sets `art_done=1` so the worker's auto-fetch won't clobber the user's pick.
+- **`GET /api/tracks/{id}/audio`** streams the native library file (`FileResponse`, range/scrub
+  support) so the trim editor can have an **audio preview** (the answer to "trim non-musical
+  intros": auto-trim is a −50 dBFS *threshold*, so audible birdsong/talking sits above it and
+  must be cut by ear — hence the in-editor player + "⤓ here" buttons).
+- **File sizes:** `/api/tracks` & `/api/tracks/{id}` now carry `library_bytes` (real `os.stat` of
+  the native file; the SELECT pulls `filepath` then `_with_size` pops it → size). New
+  **`GET /api/stats/storage`** = `{library_bytes, device_projected_bytes, device_cap_bytes}`;
+  "device used" is a **projection** (`sync.projected_device_bytes` = kept-set × `_est_bytes`)
+  because we can't read the unplugged player.
+- **Frontend:** list/grid toggle, clickable **client-side** sortable headers (numeric cols
+  right-aligned; arrows show active sort), size column, storage line in the filter bar, a
+  combined **edit modal** (cover + audio preview + trim, with replace-cover file picker), and a
+  cover **lightbox** on row/card click. Sorting is client-side over the loaded page (fine for the
+  bounded library; a >500-track library would only sort the fetched page — note if it grows).
+
 ## Phase 4 — kickoff notes for fresh sessions (READ FIRST)
 
 Phases 1–3 **and Phase 4 device sync** are merged to `main` and green (device sync verified on
