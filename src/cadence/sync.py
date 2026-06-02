@@ -25,6 +25,7 @@ import logging
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from . import pipeline
@@ -44,7 +45,8 @@ _M3U_EXT = ".m3u"     # BPM-band playlists land here, alongside the mp3s at the 
 @dataclass
 class SyncResult:
     copied: list[str] = field(default_factory=list)      # names freshly exported to the device
-    skipped: list[str] = field(default_factory=list)     # already present (idempotent)
+    rebaked: list[str] = field(default_factory=list)     # re-exported because edited since last sync
+    skipped: list[str] = field(default_factory=list)     # already present + unchanged (idempotent)
     deleted: list[str] = field(default_factory=list)     # removed from device (rotated/demoted)
     dropped_over_cap: list[str] = field(default_factory=list)  # ready but didn't fit under cap
     errors: list[str] = field(default_factory=list)      # per-track export failures (isolated)
@@ -53,10 +55,10 @@ class SyncResult:
 
     def summary(self) -> str:
         return (
-            f"copied={len(self.copied)} skipped={len(self.skipped)} "
-            f"deleted={len(self.deleted)} dropped_over_cap={len(self.dropped_over_cap)} "
-            f"errors={len(self.errors)} m3u_written={len(self.m3u_written)} "
-            f"m3u_deleted={len(self.m3u_deleted)}"
+            f"copied={len(self.copied)} rebaked={len(self.rebaked)} "
+            f"skipped={len(self.skipped)} deleted={len(self.deleted)} "
+            f"dropped_over_cap={len(self.dropped_over_cap)} errors={len(self.errors)} "
+            f"m3u_written={len(self.m3u_written)} m3u_deleted={len(self.m3u_deleted)}"
         )
 
 
@@ -121,7 +123,7 @@ def select_tracks(db: Database, cfg: Config) -> tuple[list[dict], list[dict]]:
     """
     rows = db.conn().execute(
         "SELECT id, youtube_id, filepath, artist, title, tags_cleaned, duration_sec, "
-        "trim_start_sec, trim_end_sec, created_at FROM tracks "
+        "trim_start_sec, trim_end_sec, created_at, updated_at FROM tracks "
         "WHERE status = 'ready' AND filepath IS NOT NULL "
         "ORDER BY created_at DESC, id DESC"
     ).fetchall()
@@ -185,17 +187,44 @@ def _resolve_names(keep: list[dict]) -> dict[str, dict]:
     return by_name
 
 
+# ---- staleness: has the row been edited since the device copy was baked? --------
+
+
+# FAT32 stores mtime at 2-second granularity, so require the edit to be *clearly* newer than the
+# device file before re-baking — otherwise rounding could trigger a needless re-encode every sync.
+_STALE_EPS_S = 2.0
+
+
+def _is_stale(device_file: Path, updated_at: str | None) -> bool:
+    """True if the track row changed after its device copy was written (⇒ re-bake on this sync).
+
+    Compares the row's `updated_at` (bumped by any trim/tag/art edit) to the device file's mtime.
+    Any parse/stat error → treat as fresh (don't churn): a malformed timestamp shouldn't cause a
+    re-encode storm. This is what makes a *post-sync* manual trim take effect automatically on the
+    next sync, instead of being masked by filename-idempotency.
+    """
+    if not updated_at:
+        return False
+    try:
+        edited = datetime.fromisoformat(updated_at).timestamp()
+        written = device_file.stat().st_mtime
+    except (ValueError, OSError):
+        return False
+    return edited > written + _STALE_EPS_S
+
+
 # ---- reconcile an already-mounted directory to the desired set -----------------
 
 
 def sync_to_device(db: Database, cfg: Config, dest_dir: Path, *, export=pipeline.export_for_device) -> SyncResult:
     """Make `dest_dir` (an already-mounted device) hold exactly the kept ready tracks.
 
-    Reconcile, not append: export tracks that are missing, leave present ones untouched
-    (idempotent — same name ⇒ already baked; re-baking on every plug-in would be wasteful),
-    and delete device files no longer in the kept set (rotated out, demoted to duplicate, or
-    deleted from the library). A single track's export failure is isolated, logged, and
-    recorded — it never aborts the rest of the sync.
+    Reconcile, not append: export tracks that are missing, **re-bake those edited since their
+    device copy was written** (a trim/tag/art change bumps the row's `updated_at` past the file's
+    mtime — see `_is_stale`), leave unchanged present files untouched (idempotent — no wasted
+    re-encode on every plug-in), and delete device files no longer in the kept set (rotated out,
+    demoted to duplicate, or deleted from the library). A single track's export failure is
+    isolated, logged, and recorded — it never aborts the rest of the sync.
     """
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -215,9 +244,10 @@ def sync_to_device(db: Database, cfg: Config, dest_dir: Path, *, export=pipeline
             result.errors.append(f"delete {name}: {e}")
             log.warning("could not delete %s from device: %s", name, e)
 
-    # Export the missing ones; skip those already present.
+    # Export the missing ones; re-bake the edited ones; skip the unchanged-present ones.
     for name, track in desired.items():
-        if name in existing:
+        present = name in existing
+        if present and not _is_stale(dest_dir / name, track["updated_at"]):
             result.skipped.append(name)
             continue
         src = Path(track["filepath"])
@@ -231,8 +261,9 @@ def sync_to_device(db: Database, cfg: Config, dest_dir: Path, *, export=pipeline
                 trim_start_sec=track["trim_start_sec"],
                 trim_end_sec=track["trim_end_sec"],
             )
-            result.copied.append(name)
-            log.info("exported %s -> %s", track["youtube_id"], name)
+            (result.rebaked if present else result.copied).append(name)
+            log.info("%s %s -> %s", "re-baked" if present else "exported",
+                     track["youtube_id"], name)
         except PipelineError as e:
             result.errors.append(f"{track['youtube_id']}: {e}")
             log.warning("export failed for %s: %s", track["youtube_id"], e)
