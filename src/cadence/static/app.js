@@ -30,8 +30,11 @@ function fmtDur(sec) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 const fmt1 = (v) => (v == null ? '–' : Number(v).toFixed(1));
+const fmtMB = (b) => (b == null ? '–' : `${(b / 1e6).toFixed(1)} MB`);
+const fmtGB = (b) => `${(b / 1e9).toFixed(2)} GB`;
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const artUrl = (id) => `/api/tracks/${id}/art`;
 
 // --- tabs --------------------------------------------------------------------
 
@@ -57,6 +60,12 @@ async function loadQueue() {
 
 // --- library -----------------------------------------------------------------
 
+let libTracks = [];
+let viewMode = 'list';
+let sortCol = null;       // null = server order (newest first)
+let sortDir = 'asc';
+const NUMERIC = new Set(['bpm', 'loudness_lufs', 'duration_sec', 'library_bytes']);
+
 async function loadLibrary() {
   const params = new URLSearchParams();
   const q = $('#f-q').value.trim();
@@ -67,48 +76,161 @@ async function loadLibrary() {
   if (status) params.set('status', status);
   if (bmin) params.set('bpm_min', bmin);
   if (bmax) params.set('bpm_max', bmax);
-  params.set('order', $('#f-order').value);
   try {
     const data = await api(`/api/tracks?${params}`);
+    libTracks = data.tracks;
     $('#lib-count').textContent = `${data.tracks.length} of ${data.total}`;
-    $('#lib-table tbody').innerHTML = data.tracks.map((t) => `
-      <tr>
-        <td>${esc(t.artist || t.channel || '')}</td>
-        <td>${esc(t.title || t.raw_title || '')}</td>
-        <td class="num">${fmt1(t.bpm)}</td>
-        <td class="num">${fmt1(t.loudness_lufs)}</td>
-        <td class="num">${fmtDur(t.duration_sec)}</td>
-        <td>${esc(t.audio_format || '')}</td>
-        <td><span class="status ${esc(t.status)}">${esc(t.status)}</span></td>
-        <td><button data-trim="${t.id}" class="secondary">trim</button></td>
-      </tr>`).join('');
-    $$('#lib-table [data-trim]').forEach((b) =>
-      b.addEventListener('click', () => openTrim(b.dataset.trim)));
+    renderLibrary();
+    loadStorage();
   } catch (e) { toast(`library: ${e.message}`, true); }
 }
 
+function sortedTracks() {
+  if (!sortCol) return libTracks;
+  const dir = sortDir === 'asc' ? 1 : -1;
+  const num = NUMERIC.has(sortCol);
+  return [...libTracks].sort((a, b) => {
+    const x = a[sortCol], y = b[sortCol];
+    if (x == null && y == null) return 0;
+    if (x == null) return 1;            // nulls always last
+    if (y == null) return -1;
+    if (num) return (x - y) * dir;
+    return String(x).localeCompare(String(y), undefined, { sensitivity: 'base' }) * dir;
+  });
+}
+
+function renderLibrary() {
+  $('#lib-table').classList.toggle('hidden', viewMode !== 'list');
+  $('#lib-grid').classList.toggle('hidden', viewMode !== 'grid');
+  $$('#lib-table thead th[data-sort]').forEach((th) => {
+    const active = th.dataset.sort === sortCol;
+    th.dataset.dir = active ? sortDir : '';
+  });
+  viewMode === 'list' ? renderList() : renderGrid();
+}
+
+function renderList() {
+  $('#lib-table tbody').innerHTML = sortedTracks().map((t) => `
+    <tr data-id="${t.id}">
+      <td>${esc(t.artist || t.channel || '')}</td>
+      <td>${esc(t.title || t.raw_title || '')}</td>
+      <td class="num">${fmt1(t.bpm)}</td>
+      <td class="num">${fmt1(t.loudness_lufs)}</td>
+      <td class="num">${fmtDur(t.duration_sec)}</td>
+      <td class="num">${fmtMB(t.library_bytes)}</td>
+      <td>${esc(t.audio_format || '')}</td>
+      <td><span class="status ${esc(t.status)}">${esc(t.status)}</span></td>
+      <td class="actions">
+        <button data-edit="${t.id}" class="icon" title="Edit">✎</button>
+        <button data-del="${t.id}" class="icon" title="Delete">🗑</button>
+      </td>
+    </tr>`).join('');
+  wireRows('#lib-table tbody tr');
+}
+
+function renderGrid() {
+  $('#lib-grid').innerHTML = sortedTracks().map((t) => `
+    <div class="track-card" data-id="${t.id}">
+      <div class="cover" style="background-image:url('${artUrl(t.id)}')">
+        <button data-edit="${t.id}" class="icon edit-overlay" title="Edit">✎</button>
+        <button data-del="${t.id}" class="icon del-overlay" title="Delete">🗑</button>
+      </div>
+      <div class="meta">
+        <div class="t" title="${esc(t.title || '')}">${esc(t.title || t.raw_title || '')}</div>
+        <div class="a muted" title="${esc(t.artist || '')}">${esc(t.artist || t.channel || '')}</div>
+        <div class="facts muted">${fmt1(t.bpm)} bpm · ${fmtDur(t.duration_sec)} · ${fmtMB(t.library_bytes)}</div>
+      </div>
+    </div>`).join('');
+  wireRows('#lib-grid .track-card');
+}
+
+function wireRows(sel) {
+  $$(`${sel} [data-edit]`).forEach((b) => b.addEventListener('click', (e) => {
+    e.stopPropagation(); openEdit(b.dataset.edit);
+  }));
+  $$(`${sel} [data-del]`).forEach((b) => b.addEventListener('click', (e) => {
+    e.stopPropagation(); deleteTrack(b.dataset.del);
+  }));
+  $$(sel).forEach((row) => row.addEventListener('click', () => openLightbox(row.dataset.id)));
+}
+
+async function deleteTrack(id) {
+  const t = libTracks.find((x) => String(x.id) === String(id));
+  const label = t ? `${t.artist || ''} — ${t.title || t.raw_title || id}` : `track ${id}`;
+  if (!confirm(`Delete "${label}"?\n\nRemoves the library file and drops it from the player at the next sync. This can't be undone.`)) return;
+  try {
+    await api(`/api/tracks/${id}`, { method: 'DELETE' });
+    toast('deleted');
+    loadLibrary();
+  } catch (e) { toast(`delete: ${e.message}`, true); }
+}
+
+// view toggle + sortable headers + filters
+$('#view-list').addEventListener('click', () => { viewMode = 'list'; setToggle(); renderLibrary(); });
+$('#view-grid').addEventListener('click', () => { viewMode = 'grid'; setToggle(); renderLibrary(); });
+function setToggle() {
+  $('#view-list').classList.toggle('active', viewMode === 'list');
+  $('#view-grid').classList.toggle('active', viewMode === 'grid');
+}
+$$('#lib-table thead th[data-sort]').forEach((th) => th.addEventListener('click', () => {
+  const col = th.dataset.sort;
+  if (sortCol === col) sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+  else { sortCol = col; sortDir = NUMERIC.has(col) ? 'desc' : 'asc'; }
+  renderLibrary();
+}));
 $('#f-apply').addEventListener('click', loadLibrary);
 $('#f-q').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadLibrary(); });
 
-// --- trim modal --------------------------------------------------------------
+async function loadStorage() {
+  try {
+    const s = await api('/api/stats/storage');
+    $('#storage').textContent =
+      `Library ${fmtGB(s.library_bytes)} · Device ~${fmtGB(s.device_projected_bytes)} / ${fmtGB(s.device_cap_bytes)}`;
+  } catch (e) { /* non-critical */ }
+}
 
-let trimId = null;
-async function openTrim(id) {
-  trimId = id;
+// --- cover lightbox ----------------------------------------------------------
+
+function openLightbox(id) {
+  const img = $('#lightbox-img');
+  img.onerror = () => { $('#lightbox').classList.add('hidden'); toast('no cover for this track'); };
+  img.src = `${artUrl(id)}?t=${Date.now()}`;
+  $('#lightbox').classList.remove('hidden');
+}
+$('#lightbox').addEventListener('click', () => $('#lightbox').classList.add('hidden'));
+
+// --- combined editor: cover + audio + trim ----------------------------------
+
+let editId = null;
+async function openEdit(id) {
+  editId = id;
   $('#trim-err').textContent = '';
   try {
     const t = await api(`/api/tracks/${id}`);
-    $('#trim-track').textContent = `${t.artist || ''} — ${t.title || t.raw_title || ''}`;
+    $('#edit-track').textContent = `${t.artist || ''} — ${t.title || t.raw_title || ''}`;
+    $('#edit-art').onerror = () => { $('#edit-art').classList.add('no-art'); };
+    $('#edit-art').classList.remove('no-art');
+    $('#edit-art').src = `${artUrl(id)}?t=${Date.now()}`;
+    $('#edit-audio').src = `/api/tracks/${id}/audio`;
     $('#trim-start').value = t.trim_start_sec ?? 0;
     $('#trim-end').value = t.trim_end_sec ?? (t.duration_sec ?? 0);
     $('#trim-dur').textContent = `duration: ${fmtDur(t.duration_sec)} (${fmt1(t.duration_sec)}s)`;
-    $('#trim-modal').classList.remove('hidden');
-  } catch (e) { toast(`trim: ${e.message}`, true); }
+    $('#edit-modal').classList.remove('hidden');
+  } catch (e) { toast(`edit: ${e.message}`, true); }
 }
-$('#trim-cancel').addEventListener('click', () => $('#trim-modal').classList.add('hidden'));
+
+$('#edit-cancel').addEventListener('click', closeEdit);
+function closeEdit() {
+  const a = $('#edit-audio'); a.pause(); a.removeAttribute('src'); a.load();
+  $('#edit-modal').classList.add('hidden');
+}
+
+$('#trim-start-here').addEventListener('click', () => { $('#trim-start').value = $('#edit-audio').currentTime.toFixed(2); });
+$('#trim-end-here').addEventListener('click', () => { $('#trim-end').value = $('#edit-audio').currentTime.toFixed(2); });
+
 $('#trim-save').addEventListener('click', async () => {
   try {
-    await api(`/tracks/${trimId}/trim`, {
+    await api(`/tracks/${editId}/trim`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -116,10 +238,26 @@ $('#trim-save').addEventListener('click', async () => {
         trim_end_sec: Number($('#trim-end').value),
       }),
     });
-    $('#trim-modal').classList.add('hidden');
     toast('trim saved');
     loadLibrary();
   } catch (e) { $('#trim-err').textContent = e.message; }
+});
+
+$('#edit-art-file').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    await api(`/api/tracks/${editId}/art`, {
+      method: 'POST',
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      body: file,
+    });
+    $('#edit-art').classList.remove('no-art');
+    $('#edit-art').src = `${artUrl(editId)}?t=${Date.now()}`;   // cache-bust the new cover
+    toast('cover updated');
+    loadLibrary();
+  } catch (err) { toast(`cover: ${err.message}`, true); }
+  e.target.value = '';
 });
 
 // --- playlist builder --------------------------------------------------------

@@ -14,17 +14,22 @@ inserted directly as test setup (not the production enqueue path), and the one s
 
 from __future__ import annotations
 
+import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from cadence import app as app_module
-from cadence import playlist
+from cadence import art, playlist
 from cadence.app import create_app
 from cadence.db import Database, get_setting, set_setting
 from cadence.librarian import TagSet, _SYSTEM, clean_tags
 from cadence.worker import LIBRARIAN_PROMPT_KEY, Worker
+
+FIXTURE_AUDIO = Path(__file__).parent / "fixtures" / "sample.opus"
+FAKE_ART = b"\xff\xd8\xff\xe0" + b"\x00" * 256   # JPEG magic so mime sniffs to image/jpeg
 
 
 class _NoopWorker:
@@ -110,6 +115,120 @@ def test_track_detail_and_404(client):
     assert detail["trim_end_sec"] == 180.0
 
     assert client.get("/api/tracks/999999").status_code == 404
+
+
+def test_tracks_report_library_bytes(client, tmp_path):
+    real = tmp_path / "lib" / "real.opus"
+    real.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(FIXTURE_AUDIO, real)
+    _insert(client.db, youtube_id="hasfileaaaa", filepath=str(real))
+    _insert(client.db, youtube_id="nofilebbbbb", filepath="/does/not/exist.opus")
+
+    rows = {t["youtube_id"]: t for t in client.get("/api/tracks").json()["tracks"]}
+    assert rows["hasfileaaaa"]["library_bytes"] == real.stat().st_size
+    assert rows["nofilebbbbb"]["library_bytes"] is None       # missing file → null, not a crash
+
+
+# ---- delete (hard) -----------------------------------------------------------
+
+
+def test_delete_track_hard_removes_row_file_and_archive(client, cfg, tmp_path):
+    lib = tmp_path / "lib" / "gone.opus"
+    lib.parent.mkdir(parents=True, exist_ok=True)
+    lib.write_bytes(b"\x00" * 16)
+    cfg.download.yt_dlp_archive.write_text("youtube keepmeaaaaa\nyoutube delmebbbbbb\n")
+    tid = _insert(client.db, youtube_id="delmebbbbbb", filepath=str(lib), status="ready")
+
+    resp = client.delete(f"/api/tracks/{tid}")
+    assert resp.status_code == 200
+    assert not lib.exists()                                    # library file removed
+    assert client.db.conn().execute(
+        "SELECT COUNT(*) AS n FROM tracks WHERE id=?", (tid,)).fetchone()["n"] == 0
+    archive = cfg.download.yt_dlp_archive.read_text()
+    assert "delmebbbbbb" not in archive and "keepmeaaaaa" in archive   # only its line stripped
+
+
+def test_delete_refuses_in_flight(client):
+    tid = _insert(client.db, youtube_id="busycccccc1", status="downloading")
+    resp = client.delete(f"/api/tracks/{tid}")
+    assert resp.status_code == 409
+    assert client.db.conn().execute(
+        "SELECT COUNT(*) AS n FROM tracks WHERE id=?", (tid,)).fetchone()["n"] == 1
+
+
+def test_delete_unknown_404(client):
+    assert client.delete("/api/tracks/999999").status_code == 404
+
+
+# ---- storage summary ---------------------------------------------------------
+
+
+def test_storage_summary(client, cfg, tmp_path):
+    f = tmp_path / "lib" / "a.opus"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(FIXTURE_AUDIO, f)
+    _insert(client.db, youtube_id="storeaaaaaa", filepath=str(f), duration_sec=100.0,
+            trim_start_sec=0.0, trim_end_sec=100.0)
+
+    s = client.get("/api/stats/storage").json()
+    assert s["library_bytes"] == f.stat().st_size
+    assert s["device_projected_bytes"] > 0                     # one ready track projects some mp3
+    assert s["device_cap_bytes"] == int(cfg.device.size_cap_gb * 1_000_000_000)
+
+
+# ---- cover art: serve + replace ---------------------------------------------
+
+
+def _track_with_audio(db, tmp_path, youtube_id="artaaaaaaaa", name="art.opus"):
+    f = tmp_path / "lib" / name
+    f.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(FIXTURE_AUDIO, f)
+    tid = _insert(db, youtube_id=youtube_id, filepath=str(f))
+    return tid, f
+
+
+def test_get_art_404_when_none_then_200_after_embed(client, tmp_path):
+    tid, f = _track_with_audio(client.db, tmp_path)
+    assert client.get(f"/api/tracks/{tid}/art").status_code == 404   # fixture has no cover
+
+    art.embed_art(f, FAKE_ART)
+    resp = client.get(f"/api/tracks/{tid}/art")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/jpeg"
+    assert resp.content == FAKE_ART
+
+
+def test_post_art_embeds_and_sets_done(client, tmp_path):
+    tid, f = _track_with_audio(client.db, tmp_path)
+    resp = client.post(f"/api/tracks/{tid}/art", content=FAKE_ART,
+                       headers={"Content-Type": "image/jpeg"})
+    assert resp.status_code == 200
+
+    assert art.extract_art(f)[0] == FAKE_ART                   # embedded in the file
+    assert client.db.conn().execute(
+        "SELECT art_done FROM tracks WHERE id=?", (tid,)).fetchone()["art_done"] == 1
+    assert client.get(f"/api/tracks/{tid}/art").content == FAKE_ART  # now served back
+
+
+def test_post_art_rejects_empty(client, tmp_path):
+    tid, _ = _track_with_audio(client.db, tmp_path)
+    assert client.post(f"/api/tracks/{tid}/art", content=b"").status_code == 400
+
+
+# ---- audio preview -----------------------------------------------------------
+
+
+def test_get_audio_streams_the_file(client, tmp_path):
+    tid, f = _track_with_audio(client.db, tmp_path)
+    resp = client.get(f"/api/tracks/{tid}/audio")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "audio/ogg"        # .opus → ogg mime
+    assert len(resp.content) == f.stat().st_size
+
+    _insert(client.db, youtube_id="missingfff1", filepath="/nope/gone.opus")
+    missing = client.db.conn().execute(
+        "SELECT id FROM tracks WHERE youtube_id='missingfff1'").fetchone()["id"]
+    assert client.get(f"/api/tracks/{missing}/audio").status_code == 404
 
 
 # ---- BPM-band playlist builder -----------------------------------------------

@@ -147,6 +147,17 @@ def select_tracks(db: Database, cfg: Config) -> tuple[list[dict], list[dict]]:
     return keep, dropped
 
 
+def projected_device_bytes(db: Database, cfg: Config) -> int:
+    """Estimated bytes the device would hold after a sync now: the kept set's mp3 estimates.
+
+    The dashboard's "device used" figure — we can't read the unplugged/unmounted player, so we
+    project from the same selection + size estimate the sync itself uses (`select_tracks` keep
+    set × `_est_bytes`). Always ≤ `[device].size_cap_gb`.
+    """
+    keep, _ = select_tracks(db, cfg)
+    return sum(_est_bytes(t, cfg) for t in keep)
+
+
 def playlist_member_ids(db: Database) -> set[str]:
     """Union of youtube_ids across all *enabled* saved BPM-band playlists."""
     members: set[str] = set()
