@@ -195,6 +195,73 @@ def test_feedback_without_notes_leaves_chars_done(client):
     assert row["chars_done"] == 1
 
 
+def test_set_tags_updates_name_and_triggers_reenrich(client):
+    """Inline artist/title edit: corrects the name, keeps tags_cleaned (no LLM clobber), and
+    resets chars_done/lastfm_done so R2 re-enriches for the corrected name + bumps updated_at."""
+    tid = _insert(client.db, youtube_id="renametrack", artist="Unknown Artist", title="CERTAINTY",
+                  tags_cleaned=1, chars_done=1, lastfm_done=1, created_at="2026-01-01")
+    resp = client.post(f"/api/tracks/{tid}/tags", json={"artist": "  Skee Mask ", "title": " 50 Barhocker "})
+    assert resp.status_code == 200
+    assert resp.json() == {"id": tid, "artist": "Skee Mask", "title": "50 Barhocker"}
+
+    row = client.db.conn().execute(
+        "SELECT artist, title, tags_cleaned, chars_done, lastfm_done, updated_at "
+        "FROM tracks WHERE id = ?", (tid,)).fetchone()
+    assert row["artist"] == "Skee Mask"          # trimmed
+    assert row["title"] == "50 Barhocker"
+    assert row["tags_cleaned"] == 1              # manual fix is never re-run by the LLM
+    assert row["chars_done"] == 0               # re-characterize for the new name
+    assert row["lastfm_done"] == 0              # re-fetch crowd tags for the new artist
+    assert row["updated_at"] != "2026-01-01"    # bumped → device renames/re-bakes next sync
+
+
+def test_set_tags_reembeds_into_library_file(client, tmp_path):
+    """The corrected tags land in the library file too, so the device export (-map_metadata)
+    carries them forward."""
+    import mutagen
+    lib = tmp_path / "track.opus"
+    shutil.copy(FIXTURE_AUDIO, lib)
+    tid = _insert(client.db, youtube_id="embedtrackk", filepath=str(lib))
+
+    client.post(f"/api/tracks/{tid}/tags", json={"artist": "Burial", "title": "Archangel"})
+    audio = mutagen.File(str(lib), easy=True)
+    assert audio["artist"] == ["Burial"]
+    assert audio["title"] == ["Archangel"]
+
+
+def test_set_tags_rejects_duplicate_artist_title(client):
+    """A rename that would collide with another track's artist/title is rejected (409), using the
+    same normalization as dedup — so a case/punctuation variant still clashes."""
+    _insert(client.db, youtube_id="originaltrk", artist="Aphex Twin", title="Xtal")
+    other = _insert(client.db, youtube_id="othertrackk", artist="Boards of Canada", title="Roygbiv")
+
+    # exact clash
+    resp = client.post(f"/api/tracks/{other}/tags", json={"artist": "Aphex Twin", "title": "Xtal"})
+    assert resp.status_code == 409
+    # normalized clash (different case/punctuation folds to the same key)
+    resp = client.post(f"/api/tracks/{other}/tags", json={"artist": "APHEX TWIN", "title": "Xtal!!!"})
+    assert resp.status_code == 409
+    # the row was not modified by the rejected calls
+    row = client.db.conn().execute("SELECT artist, title FROM tracks WHERE id = ?", (other,)).fetchone()
+    assert (row["artist"], row["title"]) == ("Boards of Canada", "Roygbiv")
+
+
+def test_set_tags_allows_recapitalizing_same_track(client):
+    """Re-saving the same track (self is excluded) is fine — e.g. just fixing capitalization."""
+    tid = _insert(client.db, youtube_id="selfedittrk", artist="aphex twin", title="xtal")
+    resp = client.post(f"/api/tracks/{tid}/tags", json={"artist": "Aphex Twin", "title": "Xtal"})
+    assert resp.status_code == 200
+    row = client.db.conn().execute("SELECT artist, title FROM tracks WHERE id = ?", (tid,)).fetchone()
+    assert (row["artist"], row["title"]) == ("Aphex Twin", "Xtal")
+
+
+def test_set_tags_rejects_empty_and_unknown(client):
+    tid = _insert(client.db, youtube_id="emptytagss")
+    assert client.post(f"/api/tracks/{tid}/tags", json={"artist": "  ", "title": "x"}).status_code == 400
+    assert client.post(f"/api/tracks/{tid}/tags", json={"artist": "x", "title": ""}).status_code == 400
+    assert client.post("/api/tracks/999999/tags", json={"artist": "a", "title": "b"}).status_code == 404
+
+
 def test_tracks_report_library_bytes(client, tmp_path):
     real = tmp_path / "lib" / "real.opus"
     real.parent.mkdir(parents=True, exist_ok=True)

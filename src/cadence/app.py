@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import art, discover, pipeline, playlist, sync
+from . import art, dedup, discover, librarian, pipeline, playlist, sync
 from .config import Config, load_config
 from .db import Database, get_setting, set_setting
 from .enqueue import enqueue
@@ -120,6 +120,11 @@ class FeedbackRequest(BaseModel):
     feedback: int | None = None        # -1 down / 1 up / 2 banger / null clears the rating
     reason_tags: list[str] = []
     notes: str | None = None
+
+
+class TagsRequest(BaseModel):
+    artist: str
+    title: str
 
 
 class PromptRequest(BaseModel):
@@ -365,6 +370,64 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         result = discover.refill_auditions(db, cfg)
         worker.notify()
         return result.as_dict()
+
+    @app.post("/api/tracks/{track_id}/tags")
+    def set_tags_endpoint(track_id: int, req: TagsRequest):
+        """Manually correct a track's artist/title (the dashboard inline-edit).
+
+        Unlike feedback, this DOES change the baked output: the corrected tags are re-embedded in
+        the library file and `updated_at` is bumped so the next sync renames + re-bakes the device
+        copy (which inherits the file's tags via ffmpeg `-map_metadata`). `tags_cleaned` stays 1 so
+        the worker never re-runs the LLM librarian over the manual fix, but `chars_done`/`lastfm_done`
+        are reset to 0 so the R2 characterization + Last.fm passes re-enrich for the corrected name —
+        the path that turns an 'Unknown Artist' into real genre/crowd-tags.
+        """
+        artist = req.artist.strip()
+        title = req.title.strip()
+        if not artist or not title:
+            raise HTTPException(status_code=400, detail="artist and title must be non-empty")
+
+        conn = db.conn()
+        row = conn.execute(
+            "SELECT filepath, album, year FROM tracks WHERE id = ?", (track_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"no track with id {track_id}")
+
+        # Uniqueness: reject a rename that would collide with another track's artist/title,
+        # using the same normalization as content-dedup (so it matches how dedup would judge a
+        # clash). We enforce this here instead of letting a re-dedup demote the row, so the user
+        # fixes the name up front rather than having a track silently turn into a 'duplicate'.
+        new_key = dedup.dedup_key(artist, title)
+        for other in conn.execute(
+            "SELECT id, artist, title FROM tracks WHERE id != ?", (track_id,)
+        ):
+            if dedup.dedup_key(other["artist"], other["title"]) == new_key:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"“{artist} — {title}” already exists (track {other['id']})",
+                )
+
+        # Re-embed into the library file so the device export carries the correction. Best-effort:
+        # a missing/odd file shouldn't block the DB correction (the row still drives the filename).
+        # Broad catch like art.py — mutagen raises a zoo of backend-specific errors.
+        if row["filepath"] and os.path.exists(row["filepath"]):
+            try:
+                librarian.write_tags(
+                    row["filepath"],
+                    librarian.TagSet(artist=artist, title=title,
+                                     album=row["album"], year=row["year"]),
+                )
+            except Exception as e:
+                log.warning("track %s: tag re-embed failed (db still updated): %s", track_id, e)
+
+        conn.execute(
+            "UPDATE tracks SET artist = ?, title = ?, tags_cleaned = 1, "
+            "chars_done = 0, lastfm_done = 0, updated_at = ? WHERE id = ?",
+            (artist, title, datetime.now(timezone.utc).isoformat(), track_id),
+        )
+        conn.commit()
+        return {"id": track_id, "artist": artist, "title": title}
 
     @app.delete("/api/tracks/{track_id}")
     def delete_track(track_id: int):
