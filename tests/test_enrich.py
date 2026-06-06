@@ -257,10 +257,26 @@ def test_lastfm_skipped_when_inactive(db, cfg, fixture_audio):
     assert worker.process_one() is False
 
 
-def test_lastfm_empty_result_retries_next_pass(db, cfg, fixture_audio):
-    """An empty Last.fm result (transient miss) must leave lastfm_done=0 to retry later."""
+def test_lastfm_empty_result_marks_done_and_settles(db, cfg, fixture_audio):
+    """A *completed* but empty query (artist Last.fm has no tags for) is terminal: flip
+    lastfm_done so it doesn't loop forever and starve the rest of the enrich queue."""
     active = _active_lastfm(cfg)
     worker = _worker(db, active, fixture_audio, lastfm_fn=lambda artist, cfg: [])
+    enqueue(db, RICK)
+    _drain(worker)   # would never settle if empty kept re-queuing
+
+    row = db.conn().execute("SELECT lastfm_tags, lastfm_done FROM tracks WHERE youtube_id = ?",
+                            ("dQw4w9WgXcQ",)).fetchone()
+    assert row["lastfm_done"] == 1                  # completed → done
+    assert row["lastfm_tags"] is None              # nothing stored for an empty result
+    assert worker._claim_enrichable() is None       # not wedged
+    assert worker.process_one() is False
+
+
+def test_lastfm_transient_failure_retries_next_pass(db, cfg, fixture_audio):
+    """A transient HTTP failure (None) must leave lastfm_done=0 to retry on a later pass."""
+    active = _active_lastfm(cfg)
+    worker = _worker(db, active, fixture_audio, lastfm_fn=lambda artist, cfg: None)
     enqueue(db, RICK)
     _drain(worker)
 
