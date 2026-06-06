@@ -149,6 +149,10 @@ button.icon:hover { color: var(--fg); background: var(--panel-2); }
 /* Audition cards (R3): a preview player + provenance, no editor on click. */
 .aud-card { cursor: default; }
 .aud-card .prov { font-size: 11px; font-style: italic; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* R4b taste-ranking score + "why" line. */
+.aud-card .score { font-size: 11px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.aud-card .score.score-pos { color: #6cc070; }
+.aud-card .score.score-neg { color: #c06c6c; }
 .aud-audio { width: 100%; height: 32px; margin: 8px 0 2px; }
 
 /* Feedback ratings + reason chips (R1) */

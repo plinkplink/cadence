@@ -1,4 +1,4 @@
-"""R3 audition loop — the candidate generator.
+"""R3 audition loop — the candidate generator (+ R4b ranking).
 
 Turns the user's liked tracks (👍/🔥) into new tracks to audition. Two Last.fm-backed candidate
 sources, drained **round-robin** under one shared `[discovery].refill_batch` budget so neither
@@ -20,6 +20,19 @@ The deferred Bandcamp/RYM + 1001tracklists scrapers are **not** here: all three 
 Cloudflare/JS-gated and unscrapeable from a headless server (see PASSDOWN). The tag source is the
 robust, API-backed replacement for the "browse by micro-genre" intent; DJ-set tracklist mining is
 deferred pending a headless-browser investigation.
+
+**R4b ranking** scores the audition queue against the R4a taste profile so the best candidates
+float to the top. `score_candidate` is the pure, deterministically-testable core:
+
+    score = Σ tag_weight(candidate tags) + artist_weight(artist) + harmonic-fit + novelty
+
+The taste terms are signed (a disliked tag/artist subtracts), so "− disliked" needs no separate
+term — the profile's negative weights carry it. `harmonic-fit` rewards a candidate whose BPM (via
+R5's `_HARMONIC_FACTORS`) lands in one of the user's *dominant* tempo bands; `novelty` rewards
+liked tags the library under-represents (the counter-echo-chamber lever). Two seams use it: a
+cheap pre-download filter in refill (drop sub-`score_floor` junk before spending a download) and a
+worker idle pass (`score_auditions`) that writes the full post-enrichment score to `candidate_score`
+— full because the BPM/tags it needs only exist after enrichment (see PASSDOWN's sequencing note).
 """
 
 from __future__ import annotations
@@ -27,14 +40,15 @@ from __future__ import annotations
 import json
 import logging
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Iterator
 
-from . import lastfm, pipeline
+from . import lastfm, pipeline, taste
 from .config import Config
 from .db import Database
 from .enqueue import enqueue
+from .playlist import _HARMONIC_FACTORS
 
 log = logging.getLogger("cadence.discover")
 
@@ -97,8 +111,10 @@ def refill_auditions(
     if tags:
         sources.append(_tag_candidates(tags, cfg, tag_tracks))
 
+    # R4b: the taste profile lets refill drop sub-threshold junk *before* it spends a download.
+    ctx = build_scoring_context(conn, cfg)
     _consume(db, cfg, sources, blocked=blocked, existing_ids=existing_ids,
-             resolve=resolve, result=result)
+             resolve=resolve, result=result, ctx=ctx)
 
     log.info("audition refill: %s", result.as_dict())
     return result
@@ -113,12 +129,16 @@ def _consume(
     existing_ids: set[str],
     resolve,
     result: RefillResult,
+    ctx: "ScoringContext",
 ) -> None:
     """Drain candidate `sources` round-robin into audition rows, bounded by `refill_batch`.
 
     Each candidate is `(artist, title, discovered_via)`. The artist mainstream-guard and a
     per-run `(artist, title)` dedup apply uniformly here so every source is filtered the same way;
-    a candidate whose `resolve` misses or whose id is already in the library is skipped."""
+    a candidate whose `resolve` misses or whose id is already in the library is skipped. R4b adds a
+    pre-download taste filter: a candidate whose *provisional* score (artist + provenance tag, no
+    BPM yet) is below `score_floor` is dropped before resolve, so a download is never spent on a
+    candidate the profile actively dislikes."""
     batch = cfg.discovery.refill_batch
     seen_candidates: set[str] = set()
     active = list(sources)
@@ -139,6 +159,9 @@ def _consume(
                 continue
             seen_candidates.add(ckey)
             result.candidates += 1
+            if _prescore(art, via, ctx) < cfg.discovery.score_floor:
+                result.skipped += 1
+                continue
             vid = resolve(f"{art} {title}", cfg)
             if not vid or vid in existing_ids:
                 result.skipped += 1
@@ -287,3 +310,221 @@ def _decode(blob: str | None) -> list[str]:
         return out if isinstance(out, list) else []
     except (ValueError, TypeError):
         return []
+
+
+# ---- R4b candidate ranking -------------------------------------------------
+
+
+@dataclass
+class ScoringContext:
+    """Everything the scorer needs, gathered once per pass so `score_candidate` stays pure.
+
+    `tag_weights`/`artist_weights` are the R4a taste profile (signed, [-1, 1], normalized keys).
+    `bands` are the user's dominant tempo bands `(min, max, weight)` with `weight` in [0, 1] (the
+    band's share of liked-track tempos), and `library_counts` is how often each tag already appears
+    in the established (non-audition) library — the denominator for the novelty term."""
+    tag_weights: dict[str, float] = field(default_factory=dict)
+    artist_weights: dict[str, float] = field(default_factory=dict)
+    bands: list[tuple[float, float, float]] = field(default_factory=list)
+    library_counts: Counter[str] = field(default_factory=Counter)
+    harmonic_bonus: float = 1.0
+    novelty_bonus: float = 0.5
+
+
+def build_scoring_context(conn, cfg: Config) -> ScoringContext:
+    """Assemble a `ScoringContext` from the stored taste profile + the live library/tempo stats."""
+    profile = taste.load_profile(conn)
+    return ScoringContext(
+        tag_weights=profile["tag_weights"],
+        artist_weights=profile["artist_weights"],
+        bands=_dominant_bands(conn, cfg),
+        library_counts=_library_tag_counts(conn),
+        harmonic_bonus=cfg.discovery.harmonic_bonus,
+        novelty_bonus=cfg.discovery.novelty_bonus,
+    )
+
+
+def _candidate_tags(row) -> list[str]:
+    """The tag tokens of a candidate row: crowd `lastfm_tags` + LLM `subgenre`/`genre`/`mood`.
+
+    Mirrors `taste._track_tags` exactly, so a candidate is scored against the same token namespace
+    the R4a weights were built from."""
+    return _decode(row["lastfm_tags"]) + [row["subgenre"], row["genre"], row["mood"]]
+
+
+def _unique_norm(tags) -> list[str]:
+    """Normalize tag tokens (casefold + collapse ws) and de-dup, dropping empties — so a tag that
+    appears in both `lastfm_tags` and `subgenre` is counted once."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for tag in tags:
+        key = _norm(tag)
+        if key and key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def score_candidate(*, tags, artist, bpm, ctx: ScoringContext) -> float:
+    """The R4b ranking score for one candidate — pure, so it's deterministically testable.
+
+        score = Σ tag_weight(tags) + artist_weight(artist) + harmonic-fit + novelty
+
+    The tag/artist terms are signed (disliked tokens subtract — that's the "− disliked" term);
+    harmonic-fit and novelty are non-negative bonuses scaled by their configured weights. A missing
+    `bpm` (a not-yet-enriched candidate) simply zeroes the harmonic term."""
+    keys = _unique_norm(tags)
+    tag_term = sum(ctx.tag_weights.get(k, 0.0) for k in keys)
+    artist_term = ctx.artist_weights.get(_norm(artist), 0.0)
+    harmonic = _harmonic_fit(bpm, ctx.bands) * ctx.harmonic_bonus
+    novelty = _novelty(keys, ctx) * ctx.novelty_bonus
+    return round(tag_term + artist_term + harmonic + novelty, 4)
+
+
+def _prescore(artist: str, via: str, ctx: ScoringContext) -> float:
+    """A candidate's provisional score at refill time, from only what's known pre-download.
+
+    The candidate has no row yet (no BPM, no crowd tags), but the provenance string carries the
+    tag a tag-source candidate came from (`lastfm:tag:<tag>`), which is itself a scorable token.
+    Used purely to drop sub-`score_floor` junk before a download is spent."""
+    tags = [via[len("lastfm:tag:"):]] if via.startswith("lastfm:tag:") else []
+    return score_candidate(tags=tags, artist=artist, bpm=None, ctx=ctx)
+
+
+def _harmonic_fit(bpm, bands: list[tuple[float, float, float]]) -> float:
+    """The weight of the best dominant band the candidate's BPM harmonically fits, else 0.0.
+
+    Reuses R5's `_HARMONIC_FACTORS` (×0.5/×1/×1.5/×2) so a 174-BPM track fits a 170–190 band and an
+    octave-mis-tagged 87 still fits it via ×2 (same logic as the harmonic playlist builder)."""
+    if not bpm or not bands:
+        return 0.0
+    best = 0.0
+    for lo, hi, weight in bands:
+        if any(lo <= bpm * f <= hi for f in _HARMONIC_FACTORS):
+            best = max(best, weight)
+    return best
+
+
+def _dominant_bands(conn, cfg: Config) -> list[tuple[float, float, float]]:
+    """The user's preferred tempo bands, each weighted by its share of liked-track tempos.
+
+    For every configured `[bpm].presets` band, count how many liked (👍/🔥) tracks harmonically fit
+    it; the busiest band gets weight 1.0 and the rest scale proportionally (peak-normalized). Empty
+    bands are dropped, and an empty list (no liked tempos yet) makes harmonic-fit a no-op."""
+    bpms = [
+        r["bpm"] for r in conn.execute(
+            "SELECT bpm FROM tracks WHERE feedback IN (1, 2) AND bpm IS NOT NULL"
+        )
+    ]
+    if not bpms:
+        return []
+    counts: list[tuple[float, float, int]] = []
+    for preset in cfg.bpm.presets:
+        lo, hi = float(preset.bpm_min), float(preset.bpm_max)
+        n = sum(1 for b in bpms if any(lo <= b * f <= hi for f in _HARMONIC_FACTORS))
+        if n:
+            counts.append((lo, hi, n))
+    peak = max((n for _, _, n in counts), default=0)
+    if not peak:
+        return []
+    return [(lo, hi, round(n / peak, 3)) for lo, hi, n in counts]
+
+
+def _library_tag_counts(conn) -> Counter[str]:
+    """How often each tag token appears in the established (non-audition) library.
+
+    The novelty denominator: a liked tag the user already has a lot of is *not* novel, while a liked
+    tag the library barely carries is the under-represented direction worth surfacing. Auditions
+    are excluded — they're the unrated candidates we're ranking, not the established taste."""
+    counts: Counter[str] = Counter()
+    rows = conn.execute(
+        "SELECT lastfm_tags, subgenre, genre, mood FROM tracks "
+        "WHERE source_kind IS NULL OR source_kind != 'audition'"
+    ).fetchall()
+    for row in rows:
+        for key in _unique_norm(_candidate_tags(row)):
+            counts[key] += 1
+    return counts
+
+
+def _novelty(keys: list[str], ctx: ScoringContext) -> float:
+    """Reward a candidate's *liked* tags in inverse proportion to how common they already are.
+
+    Only positively-weighted tags contribute (novelty steers exploration toward the taste, not
+    toward random noise): each adds `weight / (1 + library_count)`, so a loved tag the user owns
+    none of contributes its full weight and one they already have plenty of barely moves the score.
+    """
+    total = 0.0
+    for key in keys:
+        weight = ctx.tag_weights.get(key, 0.0)
+        if weight > 0:
+            total += weight / (1 + ctx.library_counts.get(key, 0))
+    return total
+
+
+def explain(*, tags, artist, profile: dict) -> str:
+    """A short human "why" line for an audition card, from the stored taste profile (no DB/bands).
+
+    Surfaces the dominant interpretable signal — the top matching liked tags and the artist verdict
+    — rather than the exact formula; harmonic/novelty are score-only nuances. Pure and cheap so the
+    API can derive it per row without rebuilding a full `ScoringContext`."""
+    tw, aw = profile.get("tag_weights", {}), profile.get("artist_weights", {})
+    matched = sorted(
+        ((tw.get(k, 0.0), k) for k in _unique_norm(tags) if tw.get(k, 0.0) > 0),
+        reverse=True,
+    )
+    parts: list[str] = []
+    if matched:
+        parts.append("matches " + ", ".join(k for _, k in matched[:3]))
+    artist_w = aw.get(_norm(artist), 0.0)
+    if artist_w > 0:
+        parts.append(f"liked artist {artist}")
+    elif artist_w < 0:
+        parts.append(f"⚠ disliked artist {artist}")
+    if any(tw.get(k, 0.0) < 0 for k in _unique_norm(tags)):
+        parts.append("has disliked tags")
+    return "; ".join(parts) or "no strong taste signal yet"
+
+
+def score_auditions(db: Database, cfg: Config) -> int:
+    """Score every fully-enriched, unscored audition against the current taste profile (idle pass).
+
+    Post-enrichment by design: a candidate has no BPM or crowd tags until the worker enriches it,
+    so the harmonic-fit/tag terms only become real once enrichment is done. The gate requires the
+    fields the scorer reads (BPM + cleaned artist + characterization, and Last.fm tags when a key is
+    configured); `candidate_score IS NULL` is the done-flag, so a row is scored exactly once until
+    the profile changes (the worker nulls audition scores on a rebuild to force a rescore). Does NOT
+    bump `updated_at` — `candidate_score` is library metadata and auditions never reach the device.
+    Returns the number of rows scored."""
+    conn = db.conn()
+    pending = [
+        "source_kind = 'audition'", "status = 'ready'", "candidate_score IS NULL",
+        "bpm IS NOT NULL", "tags_cleaned = 1", "chars_done = 1",
+    ]
+    if cfg.lastfm.active:
+        pending.append("lastfm_done = 1")
+    rows = conn.execute(
+        "SELECT id, artist, bpm, lastfm_tags, subgenre, genre, mood FROM tracks "
+        "WHERE " + " AND ".join(pending)
+    ).fetchall()
+    if not rows:
+        return 0
+    ctx = build_scoring_context(conn, cfg)
+    for row in rows:
+        score = score_candidate(
+            tags=_candidate_tags(row), artist=row["artist"], bpm=row["bpm"], ctx=ctx
+        )
+        conn.execute("UPDATE tracks SET candidate_score = ? WHERE id = ?", (score, row["id"]))
+    conn.commit()
+    log.info("scored %d audition(s)", len(rows))
+    return len(rows)
+
+
+def clear_audition_scores(db: Database) -> None:
+    """Null every audition's `candidate_score` so the next idle pass rescores against a new profile.
+
+    Called by the worker right after a taste-profile rebuild — the weights changed, so every cached
+    score is stale. No `updated_at` bump (auditions are off-device library metadata)."""
+    conn = db.conn()
+    conn.execute("UPDATE tracks SET candidate_score = NULL WHERE source_kind = 'audition'")
+    conn.commit()
