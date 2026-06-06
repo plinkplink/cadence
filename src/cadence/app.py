@@ -510,4 +510,20 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
 
     app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
 
+    @app.middleware("http")
+    async def _revalidate_dashboard_assets(request: Request, call_next):
+        """Force the browser to revalidate the dashboard shell + assets on every load.
+
+        Starlette's `StaticFiles` sends an ETag but no `Cache-Control`, so a browser is free to
+        serve a stale `app.js`/`style.css` from heuristic cache *without* revalidating — which
+        silently masks a UI change until a manual hard refresh. `no-cache` still lets the browser
+        store the file but requires an `If-None-Match` check each load (a cheap 304 when
+        unchanged), so an edit shows up immediately. Scoped to the SPA shell (`/`) and its assets
+        (`/static/*`); the JSON API is untouched.
+        """
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     return app

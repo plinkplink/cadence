@@ -418,3 +418,14 @@ def test_sync_now_reports_failure(client, monkeypatch):
     resp = client.post("/api/sync-now")
     assert resp.status_code == 502
     assert "not allowed" in resp.json()["detail"]
+
+
+# ---- static caching ----------------------------------------------------------
+
+
+def test_dashboard_assets_revalidate_but_api_does_not(client):
+    """The SPA shell + its assets carry `Cache-Control: no-cache` so a browser always revalidates
+    (no stale app.js after a UI edit); the JSON API is left untouched."""
+    assert client.get("/").headers.get("cache-control") == "no-cache"
+    assert client.get("/static/app.js").headers.get("cache-control") == "no-cache"
+    assert client.get("/api/stats/queue-summary").headers.get("cache-control") != "no-cache"
