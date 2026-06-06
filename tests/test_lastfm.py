@@ -107,3 +107,41 @@ def test_top_tracks_parses_and_caps(cfg):
 def test_top_tracks_empty_on_failure(cfg):
     assert lastfm.top_tracks("X", _active(cfg), http_get=lambda *a, **k: None) == []
     assert lastfm.top_tracks("X", _active(cfg), http_get=lambda *a, **k: b"nope") == []
+
+
+# --- R3 follow-up: tag source ------------------------------------------------
+
+
+def test_tag_top_tracks_parses_artist_title_pairs(cfg):
+    payload = {"tracks": {"track": [
+        {"name": "Stigma", "artist": {"name": "Noisia"}},
+        {"name": "Aztec", "artist": {"name": "Spor"}},
+    ]}}
+    out = lastfm.tag_top_tracks("neurofunk", _active(cfg), http_get=_json_get(payload))
+    assert out == [("Noisia", "Stigma"), ("Spor", "Aztec")]   # (artist, title), casing preserved
+
+
+def test_tag_top_tracks_caps_and_sends_method(cfg):
+    payload = {"tracks": {"track": [
+        {"name": f"t{i}", "artist": {"name": f"a{i}"}} for i in range(5)
+    ]}}
+    get = _json_get(payload)
+    out = lastfm.tag_top_tracks("halftime", _active(cfg, num_tag_tracks=2), http_get=get)
+    assert out == [("a0", "t0"), ("a1", "t1")]
+    assert get.seen["params"]["method"] == "tag.getTopTracks"
+    assert get.seen["params"]["tag"] == "halftime"
+
+
+def test_tag_top_tracks_skips_entries_missing_artist_or_title(cfg):
+    payload = {"tracks": {"track": [
+        {"name": "ok", "artist": {"name": "A"}},
+        {"name": "no-artist"},                      # missing artist → dropped
+        {"name": "", "artist": {"name": "B"}},      # blank title → dropped
+    ]}}
+    out = lastfm.tag_top_tracks("x", _active(cfg), http_get=_json_get(payload))
+    assert out == [("A", "ok")]
+
+
+def test_tag_top_tracks_empty_on_failure(cfg):
+    assert lastfm.tag_top_tracks("x", _active(cfg), http_get=lambda *a, **k: None) == []
+    assert lastfm.tag_top_tracks("x", _active(cfg), http_get=lambda *a, **k: b"nope") == []

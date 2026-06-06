@@ -3,7 +3,49 @@
 Operational handoff between build sessions. The frozen design lives in [Cadence.md](Cadence.md);
 this file is the running log of "done / deferred / gotchas". Newest at top.
 
-## R3 — RECOMMENDATION ENGINE, audition loop (Last.fm-only source): COMPLETE — **NEXT SESSION = R3 follow-up (scrapers) → R4** (this session)
+## R3 follow-up — RECOMMENDATION ENGINE, tag-based candidate source: COMPLETE — **NEXT SESSION = R4** (this session)
+
+The deferred "scrapers" follow-up to R3. **Pivot, decided live with the user after a feasibility
+probe:** all three originally-planned HTML sources are dead from a headless box — **RateYourMusic
+403s (Cloudflare), Bandcamp replaced `/tag/` with a React `/discover/` SPA + undocumented JSON API
+over a fixed taxonomy that omits niche subgenres, and 1001tracklists serves a JS/Cloudflare shell**
+(57 KB of `enable JavaScript`, no track markup) — i.e. the "fragile half" is fragile because it's
+Cloudflare/JS-gated, not because the HTML is messy. So instead of fragile scrapers we shipped the
+**robust, API-backed replacement for the same "browse by micro-genre" intent: a Last.fm
+`tag.getTopTracks` source.** Branch `recommender-r3-followup-tagsource` off `main` (tip `7ef8b9c`).
+Suite **144 pass / 5 smoke deselected** (added 11 unit: 4 lastfm + 7 discover). **No schema
+migration** — the tag source reads the R1/R2 columns that already exist (`lastfm_tags`/`subgenre`/
+`genre`). Verified live read-only on the box: `neurofunk`/`halftime` returned dead-on-taste pairs
+(Noisia/Sewerslvt/Ekcle); `industrial techno` leaked poppy artists (Charli xcx) — which is exactly
+what the mainstream guard is for (now extended to tags).
+
+- **`lastfm.py` — `tag_top_tracks(tag, cfg)`.** `tag.getTopTracks` → best-effort
+  `list[(artist, title)]` (the `[]`-on-any-failure contract, like `top_tracks`), capped at the new
+  `[lastfm].num_tag_tracks`. Ready-made candidate pairs — no resolve-by-artist step like the
+  similar source needs.
+- **`discover.py` — multi-source, round-robin.** `refill_auditions` was monolithic Last.fm-similar;
+  now it builds candidate **generators** (similar + tag) and drains them **round-robin** in a new
+  `_consume` under one shared `refill_batch` budget, so neither source starves the other (one liked
+  artist's 24 similar-candidates can't crowd out the tags). Each generator yields
+  `(artist, title, discovered_via)`; `_consume` applies the artist guard + a per-run `(artist,title)`
+  dedup + resolve + enqueue uniformly. New `_liked_tags(conn, cfg)` aggregates tags from
+  `lastfm_tags`+`subgenre`+`genre` of 👍/🔥 tracks, **🔥 weighted ×2**, drops `tag_blocklist`, returns
+  the top `num_tag_seeds` by weight (ties alphabetical). Provenance `lastfm:tag:<tag>` (parallels
+  `lastfm:similar:<seed>`). `RefillResult` gained `tag_seeds`. The similar source's behaviour/tests
+  are unchanged (with no liked tags, the tag generator yields nothing → identical to before).
+- **Mainstream guard now covers tags** two ways: `[discovery].tag_blocklist` (don't browse a tag at
+  all — the tag analogue of the artist `blocklist`), and the existing per-artist guard
+  (downvoted/`too_poppy`/blocklisted artist) still drops candidates a tag surfaces.
+- **`config.py` (all additive, defaulted):** `[lastfm].num_tag_tracks=3`; `[discovery].tag_seeding=
+  true`, `num_tag_seeds=6`, `tag_blocklist=[]`. ⚠️ Live `config.toml` keeps `[discovery] enabled=
+  true` from R3, and `tag_seeding` defaults **on** — so after the next restart, auto-refill will
+  also pull from your liked tags once R2 has populated `lastfm_tags`/`subgenre` on some 👍/🔥 tracks.
+- **UI:** `provenance()` in `app.js` handles `lastfm:tag:<tag>` → "via #neurofunk · Last.fm"; the
+  refill toast now reads "… from N artists + M tags". No new endpoint — `/api/discover/refill` and
+  the worker's `_maybe_refill_auditions` call the same `refill_auditions` (sources live inside it).
+- **⚠️ Deploy:** plain `sudo systemctl restart cadence` (code only — no migration, no backfill).
+
+## R3 — RECOMMENDATION ENGINE, audition loop (Last.fm-only source): COMPLETE — **NEXT SESSION = R3 follow-up (scrapers) → R4** (prior session)
 
 Fourth phase of the discovery-engine build (order R1→R5→R2→**R3**→R4; full design
 `~/.claude/plans/i-need-help-finding-elegant-newt.md`, Phase R3). Branch `recommender-r3-audition`
@@ -617,6 +659,18 @@ the player's job.
 
 ## Deferred — pick up later
 
+- [ ] **Scraper candidate sources need a headless browser — investigate, then decide (R3
+      follow-up deferral).** RYM / Bandcamp-discover / 1001tracklists are all Cloudflare/JS-gated,
+      so plain-`httpx` scraping is out (probed 2026-06-06: RYM 403; Bandcamp `/tag/`→React SPA with
+      an undocumented `discover_web` API over a fixed taxonomy missing niche subgenres;
+      1001tracklists serves a JS shell). The robust Last.fm `tag.getTopTracks` source now covers the
+      "browse by micro-genre" intent. **The one vector Last.fm can't replicate is 1001tracklists
+      DJ-set mining** (curated tracklists). Per the user: *live with the tag source for a while, then
+      investigate alternatives and weigh adding a headless browser.* Options to weigh later: (a)
+      Playwright/Chromium to render the SPA pages (~300 MB dep, fragile, fights minimal-deps +
+      single-serial-worker ethos); (b) 1001tracklists' official API (needs approval/keys); (c) an
+      alternate tracklist source with a real API; (d) accept tag-source-only. Don't build until the
+      tag source has been used enough to know whether DJ-set mining is actually missed.
 - [ ] **Chromaprint / fuzzy dedup (harder path).** v1 catches same-song re-uploads via
       cleaned tags only. Acoustic dedup (different masters, live vs studio, or tracks whose
       tags never cleaned) needs Chromaprint — `pyacoustid` + the **`fpcalc` binary** (not yet

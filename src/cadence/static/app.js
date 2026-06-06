@@ -375,11 +375,12 @@ async function loadAuditions() {
   } catch (e) { toast(`auditions: ${e.message}`, true); }
 }
 
-// "lastfm:similar:Noisia" -> "via Noisia · Last.fm"
+// "lastfm:similar:Noisia" -> "via Noisia · Last.fm"; "lastfm:tag:neurofunk" -> "via #neurofunk · Last.fm"
 function provenance(via) {
   if (!via) return '';
   const p = String(via).split(':');
   if (p[0] === 'lastfm' && p[1] === 'similar' && p[2]) return `via ${esc(p.slice(2).join(':'))} · Last.fm`;
+  if (p[0] === 'lastfm' && p[1] === 'tag' && p[2]) return `via #${esc(p.slice(2).join(':'))} · Last.fm`;
   return esc(via);
 }
 
@@ -429,7 +430,7 @@ $('#aud-refill').addEventListener('click', async () => {
   btn.disabled = true; btn.textContent = '↻ Refilling…';
   try {
     const r = await api('/api/discover/refill', { method: 'POST' });
-    toast(`refill: +${r.enqueued} new (${r.candidates} candidates from ${r.seeds} liked artists)`);
+    toast(`refill: +${r.enqueued} new (${r.candidates} candidates from ${r.seeds} artists + ${r.tag_seeds} tags)`);
     loadAuditions();
   } catch (e) { toast(`refill: ${e.message}`, true); }
   finally { btn.disabled = false; btn.textContent = '↻ Refill audition queue'; }

@@ -91,6 +91,7 @@ class LastFM:
     num_tags: int           # top-N crowd tags to keep per track
     num_similar: int        # top-N similar artists per seed (R3 candidate expansion)
     num_top_tracks: int     # top-N tracks per similar artist to audition (R3)
+    num_tag_tracks: int     # top-N tracks per liked tag to audition (R3 follow-up tag source)
 
     @property
     def active(self) -> bool:
@@ -101,18 +102,22 @@ class LastFM:
 class Discovery:
     """R3 audition loop: turn liked tracks into new candidates to audition (Last.fm-only in v1).
 
-    Effective only when `enabled` *and* Last.fm is reachable (`cfg.lastfm.active`) — there is no
-    other candidate source yet, so a keyless install can't discover anything. `auto_refill` gates
-    the worker-idle low-water trigger; the manual "Refill" button works regardless of it.
+    Effective only when `enabled` *and* Last.fm is reachable (`cfg.lastfm.active`) — every candidate
+    source is Last.fm-backed (similar-artists + the R3-follow-up tag source), so a keyless install
+    can't discover anything. `auto_refill` gates the worker-idle low-water trigger; the manual
+    "Refill" button works regardless of it.
     """
     enabled: bool
     auto_refill: bool           # worker refills when idle and unrated auditions < low_water_mark
     low_water_mark: int         # refill threshold (unrated audition count)
-    refill_batch: int           # max candidates enqueued per refill (bounds a run)
+    refill_batch: int           # max candidates enqueued per refill (bounds a run, across all sources)
     ytsearch_count: int         # yt-dlp ytsearchN fan when resolving a candidate to a video
     cache_ttl_days: int         # freshness window for the similar-artist cache
     cooldown_sec: float         # min seconds between worker auto-refills (dry-run backstop)
     blocklist: tuple[str, ...]  # artist names to never audition (the mainstream guard seed)
+    tag_seeding: bool           # enable the tag source (top tracks of liked sub-genre tags)
+    num_tag_seeds: int          # how many top liked tags to expand per refill
+    tag_blocklist: tuple[str, ...]  # tags to never browse (the mainstream guard, tag analogue)
 
 
 @dataclass(frozen=True)
@@ -248,6 +253,7 @@ def from_dict(data: dict) -> Config:
             num_tags=int(lastfm.get("num_tags", 8)),
             num_similar=int(lastfm.get("num_similar", 12)),
             num_top_tracks=int(lastfm.get("num_top_tracks", 2)),
+            num_tag_tracks=int(lastfm.get("num_tag_tracks", 3)),
         ),
         discovery=Discovery(
             enabled=bool(disc.get("enabled", False)),
@@ -258,6 +264,11 @@ def from_dict(data: dict) -> Config:
             cache_ttl_days=int(disc.get("cache_ttl_days", 7)),
             cooldown_sec=float(disc.get("cooldown_sec", 1800)),
             blocklist=tuple(str(a).strip() for a in disc.get("blocklist", []) if str(a).strip()),
+            tag_seeding=bool(disc.get("tag_seeding", True)),
+            num_tag_seeds=int(disc.get("num_tag_seeds", 6)),
+            tag_blocklist=tuple(
+                str(t).strip().lower() for t in disc.get("tag_blocklist", []) if str(t).strip()
+            ),
         ),
         bpm=BPM(default_band=(int(band[0]), int(band[1])), presets=presets),
         device=Device(

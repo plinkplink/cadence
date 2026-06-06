@@ -31,21 +31,28 @@ enabled        = true
 num_tags       = 8          # top-N crowd tags to keep per track
 num_similar    = 12         # top-N similar artists per liked seed (R3 candidate expansion)
 num_top_tracks = 2          # top-N tracks per similar artist to audition (R3)
+num_tag_tracks = 3          # top-N tracks per liked tag to audition (R3 follow-up tag source)
 # base_url = "https://ws.audioscrobbler.com/2.0/"   # override only if proxying
 
 [discovery]
-# R3 audition loop: turn 👍/🔥 ratings into new tracks to audition. Candidates come from Last.fm
-# similar-artists (v1's only source — needs `[lastfm]` enabled + a key), are resolved to YouTube
-# via yt-dlp `ytsearch`, and auto-enqueued as `source_kind='audition'` (kept off the device until
-# you rate one up in the Audition tab). Off by default — flip `enabled` once you have a few likes.
+# R3 audition loop: turn 👍/🔥 ratings into new tracks to audition. Candidates come from two
+# Last.fm-backed sources (needs `[lastfm]` enabled + a key) — similar-artists of liked artists, and
+# top tracks of liked sub-genre tags — drained round-robin under one `refill_batch` budget. They're
+# resolved to YouTube via yt-dlp `ytsearch` and auto-enqueued as `source_kind='audition'` (kept off
+# the device until you rate one up in the Audition tab). Off by default — flip `enabled` once you
+# have a few likes. (The Bandcamp/RYM + 1001tracklists scrapers from the original plan are deferred:
+# all three are Cloudflare/JS-gated and unscrapeable from a headless server — see PASSDOWN.)
 enabled        = false
 auto_refill    = true       # worker tops the queue up when idle and unrated auditions < low_water_mark
 low_water_mark = 12         # refill threshold (unrated audition count)
-refill_batch   = 15         # max candidates enqueued per refill run (bounds disk/download churn)
+refill_batch   = 15         # max candidates enqueued per refill run, across all sources (bounds churn)
 ytsearch_count = 3          # yt-dlp ytsearchN fan when resolving a candidate "artist title" to a video
 cache_ttl_days = 7          # how long to cache a seed's similar-artist list before re-querying Last.fm
 cooldown_sec   = 1800       # min seconds between worker auto-refills (backstop against dry-run churn)
 blocklist      = []         # artist names to never audition, e.g. ["Taylor Swift"] (the mainstream guard)
+tag_seeding    = true       # enable the tag source (top tracks of your most-liked sub-genre tags)
+num_tag_seeds  = 6          # how many top liked tags to expand per refill
+tag_blocklist  = []         # tags to never browse, e.g. ["pop", "mainstream"] (the guard, tag side)
 
 [bpm]
 default_band = [165, 175]  # running cadence target (Phase 2)
