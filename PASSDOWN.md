@@ -3,7 +3,41 @@
 Operational handoff between build sessions. The frozen design lives in [Cadence.md](Cadence.md);
 this file is the running log of "done / deferred / gotchas". Newest at top.
 
-## R1 — RECOMMENDATION ENGINE, feedback capture: COMPLETE (this session)
+## Dashboard polish + R1 follow-ups: COMPLETE — **NEXT SESSION = R5** (this session)
+
+Three small PRs landed on `main` after R1 (#13), all merged: tip is `f93891a`. Suite **85 pass /
+3 smoke deselected** (R1 added 5, the cache fix added 1). All frontend/middleware — no schema or
+worker change since R1.
+
+- **#14 — static `no-cache` (gotcha worth remembering).** Starlette's `StaticFiles` sends an ETag
+  but no `Cache-Control`, so browsers heuristically reuse a stale `app.js`/`style.css` *without
+  revalidating* — a dashboard edit then looks broken (e.g. empty feedback controls) until a hard
+  refresh. A middleware now sets `Cache-Control: no-cache` on `/` and `/static/*`, forcing an
+  `If-None-Match` revalidation each load (cheap 304 when unchanged). **If you edit the dashboard
+  and it looks stale, it's almost always browser cache, not your code.**
+- **#15 — seven dashboard UI tweaks (frontend only).** Queue tab/landing page removed → the queue
+  is a compact auto-refreshed read-out in the header (`#queue-readout`, non-zero statuses + total),
+  right of the nav on wide screens, wrapping under it on narrow. **Library is the landing tab**
+  (loaded on boot). **Grid is the default view.** Grid cards lost their hover ✎/🗑 overlays —
+  clicking a card opens the editor modal; the editor gained a bottom-left **Delete track** button
+  and a click-to-zoom cover; **Close is now an × top-right**; trim start/end inputs load at
+  `toFixed(2)`. List rows are unchanged (row-click still enlarges the cover).
+
+### → Next chunk: **R5 — harmonic BPM bands** (recommendation engine, phase R5)
+
+Per the plan's suggested build order (R1→**R5**→R2→R3→R4): R5 is small and immediately useful, and
+unlocks the techno/halftime tempo zones while canceling librosa's octave error. **Full design:**
+`~/.claude/plans/i-need-help-finding-elegant-newt.md` (read Part A1 + the Phase R5 section).
+- **Scope:** add a "harmonic match" mode to `playlist.build_band_playlist` — a track qualifies if
+  `bpm`, `bpm×2`, `bpm÷2`, or `bpm×1.5` lands in the band — wired through `GET /api/playlist/preview`
+  + `POST /api/playlists` (`app.py`) and the playlist-builder UI; add the A1 band presets to the
+  builder and to `config.py` `[bpm]`. The R1 columns are already in place; R5 needs no migration.
+- **Merge base:** branch off `main` (`f93891a`); one branch+PR per the usual workflow.
+- **Key files:** `src/cadence/playlist.py`, `app.py` (preview/save endpoints), `config.py`,
+  `static/{index.html,app.js}`, tests in `tests/test_dashboard.py` (mirror the existing band tests).
+- R2 (LLM/Last.fm characterization) → R3 (audition loop) → R4 (taste profile) follow after.
+
+## R1 — RECOMMENDATION ENGINE, feedback capture: COMPLETE (prior session)
 
 First phase of the discovery-engine build (full design: `~/.claude/plans/i-need-help-finding-
 elegant-newt.md`; phases R1–R5). Branch `recommender-r1-feedback`, off `main` (the rebake PR #12
