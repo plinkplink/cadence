@@ -91,11 +91,13 @@ async function loadLibrary() {
   const bmin = $('#f-bpm-min').value;
   const bmax = $('#f-bpm-max').value;
   const genre = $('#f-genre').value.trim();
+  const source = $('#f-source').value;
   if (q) params.set('q', q);
   if (status) params.set('status', status);
   if (bmin) params.set('bpm_min', bmin);
   if (bmax) params.set('bpm_max', bmax);
   if (genre) params.set('genre', genre);
+  if (source) params.set('source_kind', source);
   if ($('#f-hide-down').checked) params.set('hide_downvoted', '1');
   try {
     const data = await api(`/api/tracks?${params}`);
@@ -130,11 +132,20 @@ function renderLibrary() {
   viewMode === 'list' ? renderList() : renderGrid();
 }
 
+// An "audition" pill for the unified Library views: a discovery candidate (source_kind='audition')
+// stays off the device until an up/🔥 rating promotes it to 'manual', so it's visually distinct
+// from a manual add that simply hasn't been rated yet. Title hints at its discovery provenance.
+function srcBadge(t) {
+  if (t.source_kind !== 'audition') return '';
+  const why = t.discovered_via ? provenance(t.discovered_via) : 'discovered candidate';
+  return ` <span class="src-badge" title="${esc(why)} — off-device until you rate it up">🎧 audition</span>`;
+}
+
 function renderList() {
   $('#lib-table tbody').innerHTML = sortedTracks().map((t) => `
     <tr data-id="${t.id}">
       <td>${esc(t.artist || t.channel || '')}</td>
-      <td>${esc(t.title || t.raw_title || '')}</td>
+      <td>${esc(t.title || t.raw_title || '')}${srcBadge(t)}</td>
       <td class="num">${fmt1(t.bpm)}</td>
       <td class="num">${fmt1(t.loudness_lufs)}</td>
       <td class="num">${fmtDur(t.duration_sec)}</td>
@@ -156,7 +167,7 @@ function renderGrid() {
     <div class="track-card" data-id="${t.id}">
       <div class="cover" style="background-image:url('${artUrl(t.id)}')"></div>
       <div class="meta">
-        <div class="t" title="${esc(t.title || '')}">${esc(t.title || t.raw_title || '')}</div>
+        <div class="t" title="${esc(t.title || '')}">${esc(t.title || t.raw_title || '')}${srcBadge(t)}</div>
         <div class="a muted" title="${esc(t.artist || '')}">${esc(t.artist || t.channel || '')}</div>
         <div class="facts muted">${fmt1(t.bpm)} bpm · ${fmtDur(t.duration_sec)} · ${fmtMB(t.library_bytes)}</div>
         <div class="card-fb">${feedbackButtons(t)}</div>
@@ -224,6 +235,7 @@ $$('#lib-table thead th[data-sort]').forEach((th) => th.addEventListener('click'
 }));
 $('#f-apply').addEventListener('click', loadLibrary);
 $('#f-hide-down').addEventListener('change', loadLibrary);
+$('#f-source').addEventListener('change', loadLibrary);
 $('#f-q').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadLibrary(); });
 $('#f-genre').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadLibrary(); });
 
