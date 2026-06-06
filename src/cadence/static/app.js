@@ -265,6 +265,7 @@ function beginTitleEdit(id, artist, title) {
     `<input id="et-artist" placeholder="artist"> — <input id="et-title" placeholder="title">` +
     `<button id="et-save">Save</button>` +
     `<button id="et-cancel" class="icon" title="Cancel">✕</button>` +
+    `<span id="et-err" class="err"></span>` +
     `</span>`;
   $('#et-artist').value = artist;
   $('#et-title').value = title;
@@ -280,7 +281,9 @@ function beginTitleEdit(id, artist, title) {
 async function saveTitle(id) {
   const artist = $('#et-artist').value.trim();
   const title = $('#et-title').value.trim();
-  if (!artist || !title) { toast('artist and title are required', true); return; }
+  const err = $('#et-err');
+  if (err) err.textContent = '';
+  if (!artist || !title) { if (err) err.textContent = 'artist and title are required'; return; }
   try {
     await api(`/api/tracks/${id}/tags`, {
       method: 'POST',
@@ -290,7 +293,10 @@ async function saveTitle(id) {
     toast('saved — re-fetching tags for the new name');
     renderTitle({ id, artist, title });
     loadLibrary();
-  } catch (e) { toast(`save: ${e.message}`, true); }
+  } catch (e) {
+    // Keep the form open so the user can fix a clash (409) or other error in place.
+    if (err) err.textContent = e.message; else toast(`save: ${e.message}`, true);
+  }
 }
 
 // R2 worker-derived attributes, read-only: "genre · subgenre · mood" + Last.fm crowd tags.
