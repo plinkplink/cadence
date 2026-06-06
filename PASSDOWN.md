@@ -3,7 +3,72 @@
 Operational handoff between build sessions. The frozen design lives in [Cadence.md](Cadence.md);
 this file is the running log of "done / deferred / gotchas". Newest at top.
 
-## R5 — RECOMMENDATION ENGINE, harmonic BPM bands: COMPLETE — **NEXT SESSION = R2** (this session)
+## R2 — RECOMMENDATION ENGINE, characterize tracks (LLM + Last.fm): COMPLETE — **NEXT SESSION = R3** (this session)
+
+Third phase of the discovery-engine build to land (order R1→R5→**R2**→R3→R4; full design
+`~/.claude/plans/i-need-help-finding-elegant-newt.md`, Phase R2). Branch
+`recommender-r2-characterize` → PR **#19 merged** to `main` (tip `de0d615`). Suite **115 pass /
+3 smoke deselected** (R2 added 27). R2 *populates* the descriptive columns R1 already migrated
+(`genre`/`subgenre`/`mood`/`lastfm_tags`) — two new idle-time enrichment processors on the same
+serial worker that already does loudness/BPM/tags/art. The branch also carried two UI follow-ups
+the user asked to slip in (inline artist/title edit + a Last.fm loop fix).
+
+- **LLM characterization (`librarian.characterize`).** Same Ollama structured-output +
+  validate-retry contract as `clean_tags` (the retry loop is now a shared `_validate_retry`
+  helper both call). Infers `genre`/`subgenre`/`mood` and **distills the user's free-text `notes`
+  into `reason_tags`** (chips from the prose only, never the title). New `Characterization`
+  Pydantic model. A deterministic `TagValidationError` is terminal — the worker marks `chars_done`
+  with nulls rather than re-asking forever (mirrors the `clean_tags` give-up).
+- **Last.fm client (`src/cadence/lastfm.py`, new).** Read-only `artist.getTopTags` →
+  `lastfm_tags`, mirroring `art.py`'s injectable `HttpGet` seam. ⚠️ **Return contract is
+  `list | None`, and this matters:** a *completed* query (even an **empty** list — many artists,
+  and our `"Unknown Artist"` placeholder, simply have no tags) is **terminal** and flips
+  `lastfm_done`; only `None` (a transient HTTP failure incl. rate-limiting) is retried. The first
+  cut flipped the flag only on a *non-empty* result, which made a no-tags artist loop forever on
+  "no Last.fm tags…" every poll and **starve every track behind it** (the worker claims the oldest
+  enrichable row and that row never settled). Lesson for any future best-effort enricher: "empty"
+  and "failed" must be distinguishable, or the oldest-first claim starves the queue.
+- **Secret handling (`.env`).** Last.fm key is a secret in a **gitignored `.env`**
+  (`LASTFM_API_KEY`), loaded by a tiny hand-rolled parser in `config.py` (no python-dotenv dep).
+  Resolution: explicit `[lastfm].api_key` in config.toml (even empty — lets tests force-disable)
+  → `os.environ` → `.env`. New `[lastfm]` config (`enabled`/`base_url`/`num_tags`); effective only
+  when `enabled` **and** a key is present (`cfg.lastfm.active`). ⚠️ **`.env` is now in
+  `.gitignore`** — keep it that way. The live key is set; the conftest fixture sets
+  `[lastfm] enabled=false` so tests stay isolated from it.
+- **Schema (additive, applied to live DB on `init()`).** Two done-flags added to **both**
+  `db.SCHEMA` and `_ADDED_COLUMNS`: `chars_done`/`lastfm_done` `INTEGER NOT NULL DEFAULT 0`
+  (like `loudness_done`/`art_done`). Verified idempotent on a live-DB copy (no data loss,
+  integrity ok). The migration runs on the next service restart.
+- **Worker.** Two processors gated on clean tags (like art). Distilled chips are **unioned** with
+  the user's clicked chips (`_merge_reason_tags`, order-stable, user chips never dropped).
+  `_claim_enrichable`'s predicate is now **dynamic** — the `lastfm_done = 0` clause is added only
+  when a key is configured, so a keyless install never selects a track for a no-op pass (and adding
+  a key later naturally backfills old tracks).
+- **API.** `POST /api/tracks/{id}/feedback` resets `chars_done = 0` **when notes are present** (so
+  the worker re-distills on the next idle pass) — still **no `updated_at` bump** (the R1 no-rebake
+  rule holds). `GET /api/tracks` gained `genre`/`subgenre`/`mood` exact-match filters. Editor
+  surfaces `genre · subgenre · mood` + Last.fm tags read-only; library filter bar gained a genre
+  input.
+- **Inline artist/title edit (UI follow-up).** Hover-pencil on the editor's title → two inline
+  inputs + Save. New **`POST /api/tracks/{id}/tags`**: re-embeds the corrected tags into the
+  library file (`librarian.write_tags`) so the device export carries them via ffmpeg
+  `-map_metadata`; **bumps `updated_at`** (device renames/re-bakes next sync); keeps
+  `tags_cleaned=1` (LLM never re-clobbers a manual fix) but **resets `chars_done`/`lastfm_done=0`**
+  so R2 re-enriches for the corrected name — *the* path that turns an `Unknown Artist` into real
+  genre + crowd-tags. **Uniqueness is validated up front** (409, via `dedup.dedup_key` so
+  case/punctuation variants clash too; self excluded) instead of letting a re-dedup silently demote
+  the row to `duplicate`. The dedup `fingerprint` is deliberately **not** reset on rename.
+- **⚠️ Deploy:** needs `sudo systemctl restart cadence` to pick up the merged code + run the
+  migration (the dashboard can't restart itself — the sudoers drop-in only allows the sync
+  oneshot). After restart the worker idle-enriches the existing library: Last.fm tags populate
+  independently; `genre`/`subgenre`/`mood` need **Ollama reachable**. Re-characterization on a
+  rename also depends on Ollama.
+- **Next: R3** (audition loop) — new `discover.py` candidate generator (Last.fm similar-artists +
+  Bandcamp/RYM + 1001tracklists), the **similar-artist cache deferred from R2**, YouTube resolve
+  via the yt-dlp seam, auto-enqueue `source_kind='audition'`, drop-aligned preview UI. Then R4
+  (taste profile + `candidate_score` ranking).
+
+## R5 — RECOMMENDATION ENGINE, harmonic BPM bands: COMPLETE — **NEXT SESSION = R2** (prior session)
 
 Second phase of the discovery-engine build to land (order is R1→**R5**→R2→R3→R4; full design
 `~/.claude/plans/i-need-help-finding-elegant-newt.md`, Part A1 + Phase R5). Branch
