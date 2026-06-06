@@ -61,21 +61,24 @@ $$('#tabs button').forEach((btn) => btn.addEventListener('click', () => {
   if (tab === 'settings') loadPrompt();
 }));
 
-// --- queue -------------------------------------------------------------------
+// --- queue (compact header read-out, auto-refreshed) -------------------------
 
 async function loadQueue() {
   try {
     const data = await api('/api/stats/queue-summary');
-    $('#queue-summary').innerHTML = Object.entries(data.counts)
-      .map(([k, n]) => `<div class="card"><div class="n">${n}</div><div class="label">${k}</div></div>`)
-      .join('') + `<div class="card"><div class="n">${data.total}</div><div class="label">total</div></div>`;
+    // Only surface non-zero statuses to stay compact, with total always pinned at the end.
+    const parts = Object.entries(data.counts)
+      .filter(([, n]) => n > 0)
+      .map(([k, n]) => `<span class="q-stat"><b>${n}</b> ${k}</span>`);
+    parts.push(`<span class="q-stat total"><b>${data.total}</b> total</span>`);
+    $('#queue-readout').innerHTML = parts.join('');
   } catch (e) { /* leave last good view */ }
 }
 
 // --- library -----------------------------------------------------------------
 
 let libTracks = [];
-let viewMode = 'list';
+let viewMode = 'grid';
 let sortCol = null;       // null = server order (newest first)
 let sortDir = 'asc';
 const NUMERIC = new Set(['bpm', 'loudness_lufs', 'duration_sec', 'library_bytes']);
@@ -141,16 +144,14 @@ function renderList() {
         <button data-del="${t.id}" class="icon" title="Delete">🗑</button>
       </td>
     </tr>`).join('');
-  wireRows('#lib-table tbody tr');
+  // List rows keep their explicit ✎/🗑 buttons; clicking the row body enlarges the cover.
+  wireRows('#lib-table tbody tr', openLightbox);
 }
 
 function renderGrid() {
   $('#lib-grid').innerHTML = sortedTracks().map((t) => `
     <div class="track-card" data-id="${t.id}">
-      <div class="cover" style="background-image:url('${artUrl(t.id)}')">
-        <button data-edit="${t.id}" class="icon edit-overlay" title="Edit">✎</button>
-        <button data-del="${t.id}" class="icon del-overlay" title="Delete">🗑</button>
-      </div>
+      <div class="cover" style="background-image:url('${artUrl(t.id)}')"></div>
       <div class="meta">
         <div class="t" title="${esc(t.title || '')}">${esc(t.title || t.raw_title || '')}</div>
         <div class="a muted" title="${esc(t.artist || '')}">${esc(t.artist || t.channel || '')}</div>
@@ -158,10 +159,11 @@ function renderGrid() {
         <div class="card-fb">${feedbackButtons(t)}</div>
       </div>
     </div>`).join('');
-  wireRows('#lib-grid .track-card');
+  // Cards have no overlay buttons now — clicking the card opens the editor (delete lives there).
+  wireRows('#lib-grid .track-card', openEdit);
 }
 
-function wireRows(sel) {
+function wireRows(sel, onRowClick) {
   $$(`${sel} [data-edit]`).forEach((b) => b.addEventListener('click', (e) => {
     e.stopPropagation(); openEdit(b.dataset.edit);
   }));
@@ -171,7 +173,7 @@ function wireRows(sel) {
   $$(`${sel} [data-fb]`).forEach((b) => b.addEventListener('click', (e) => {
     e.stopPropagation(); setFeedback(b.closest('.fb').dataset.id, Number(b.dataset.fb));
   }));
-  $$(sel).forEach((row) => row.addEventListener('click', () => openLightbox(row.dataset.id)));
+  $$(sel).forEach((row) => row.addEventListener('click', () => onRowClick(row.dataset.id)));
 }
 
 async function setFeedback(id, value) {
@@ -192,12 +194,13 @@ async function setFeedback(id, value) {
   } catch (e) { toast(`feedback: ${e.message}`, true); }
 }
 
-async function deleteTrack(id) {
+async function deleteTrack(id, fromModal) {
   const t = libTracks.find((x) => String(x.id) === String(id));
   const label = t ? `${t.artist || ''} — ${t.title || t.raw_title || id}` : `track ${id}`;
   if (!confirm(`Delete "${label}"?\n\nRemoves the library file and drops it from the player at the next sync. This can't be undone.`)) return;
   try {
     await api(`/api/tracks/${id}`, { method: 'DELETE' });
+    if (fromModal) closeEdit();   // confirmed above, so it's safe to tear the modal down now
     toast('deleted');
     loadLibrary();
   } catch (e) { toast(`delete: ${e.message}`, true); }
@@ -253,8 +256,8 @@ async function openEdit(id) {
     $('#edit-art').classList.remove('no-art');
     $('#edit-art').src = `${artUrl(id)}?t=${Date.now()}`;
     $('#edit-audio').src = `/api/tracks/${id}/audio`;
-    $('#trim-start').value = t.trim_start_sec ?? 0;
-    $('#trim-end').value = t.trim_end_sec ?? (t.duration_sec ?? 0);
+    $('#trim-start').value = Number(t.trim_start_sec ?? 0).toFixed(2);
+    $('#trim-end').value = Number(t.trim_end_sec ?? (t.duration_sec ?? 0)).toFixed(2);
     $('#trim-dur').textContent = `duration: ${fmtDur(t.duration_sec)} (${fmt1(t.duration_sec)}s)`;
     editFb = { feedback: t.feedback ?? null, reason_tags: Array.isArray(t.reason_tags) ? [...t.reason_tags] : [] };
     $('#edit-notes').value = t.notes || '';
@@ -303,6 +306,10 @@ function closeEdit() {
   const a = $('#edit-audio'); a.pause(); a.removeAttribute('src'); a.load();
   $('#edit-modal').classList.add('hidden');
 }
+
+// Click the modal cover to enlarge it (the lightbox now lives behind the editor, not the rows).
+$('#edit-art').addEventListener('click', () => { if (editId) openLightbox(editId); });
+$('#edit-delete').addEventListener('click', () => { if (editId) deleteTrack(editId, true); });
 
 $('#trim-start-here').addEventListener('click', () => { $('#trim-start').value = $('#edit-audio').currentTime.toFixed(2); });
 $('#trim-end-here').addEventListener('click', () => { $('#trim-end').value = $('#edit-audio').currentTime.toFixed(2); });
@@ -431,5 +438,6 @@ $('#sync-now').addEventListener('click', async () => {
 
 // --- boot --------------------------------------------------------------------
 
+loadLibrary();                  // Library is the landing tab now
 loadQueue();
 setInterval(loadQueue, 4000);
