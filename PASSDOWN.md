@@ -59,6 +59,14 @@ then load the Audition tab and confirm cards show a `★ score` + "why" line ran
   discovery source) goes through `enqueue()` / `/enqueue` / `/enqueue_playlist` — never a second
   DB-insert path. `enqueue(..., source_kind=, discovered_via=)` sets provenance on INSERT only
   (re-enqueue keeps the original — a manual track re-surfaced by discovery is never demoted).
+- **Discovery seeds canonical artist/title; the worker skips the LLM for seeded rows.** A discovery
+  candidate is a Last.fm `(artist, title)` we searched YouTube for, so `discover` passes them to
+  `enqueue(..., artist=, title=)` and the worker's clean_tags step uses them verbatim (still
+  writing file ID3) instead of LLM-parsing the YouTube `raw_title`. Audition hits are usually
+  '– Topic' auto-uploads whose title is a bare song name with no "Artist - Title" — the LLM
+  mangles those into an empty artist (the "— —" symptom) and burns 3 validation retries. Manual
+  enqueue leaves artist/title null → LLM derives them as before. Seed presence (both non-empty),
+  not `source_kind`, is the switch.
 - **The library is a pristine native bitstream.** Loudness (P2) and silence-trim (P3) are
   **measured and stored, never applied to the library.** The Phase 4 device export
   (`pipeline.export_for_device`) is the ONE place they're baked: ffmpeg `loudnorm=I=target` +

@@ -339,28 +339,39 @@ class Worker:
         # LLM tag cleanup: raw_title -> structured tags, embedded in the file.
         if not row["tags_cleaned"]:
             tags = None
-            try:
-                # The channel/uploader is a hint: it's often the artist (esp. YouTube-Music
-                # '<Artist> - Topic' uploads), so feeding it lets the model resolve a real
-                # name for many otherwise-unparseable titles. The system prompt is whatever the
-                # user last saved in the dashboard (falls back to the built-in default).
-                tags = self._clean_tags(
-                    row["raw_title"], self.cfg,
-                    channel=row["channel"],
-                    system_prompt=self._librarian_prompt(),
-                )
-            except librarian.TagValidationError as e:
-                # Deterministic failure: the model can't parse this title into valid tags
-                # (e.g. a bare/non-music title). Re-queuing it would hammer the LLM every
-                # idle pass forever and block later tracks. Give up with the channel as the
-                # artist (far better than 'Unknown Artist' for by-artist browsing) so the
-                # track still gets a name + thumbnail art and leaves the enrich queue.
-                tags = TagSet(artist=row["channel"] or "Unknown Artist", title=row["raw_title"])
-                log.info("track %s: tags unfixable (%s); fallback artist=%r",
-                         track_id, e, tags.artist)
-            except PipelineError as e:  # transient (transport/shape) — retry on a later pass
-                self._set(track_id, error_msg=f"tags: {e}")
-                log.warning("track %s tag cleanup failed (will retry): %s", track_id, e)
+            seed_artist = (row["artist"] or "").strip()
+            seed_title = (row["title"] or "").strip()
+            if seed_artist and seed_title:
+                # The row was seeded with canonical names by the discovery generator (it searched
+                # YouTube for this exact Last.fm artist/title). Trust them — skip the LLM parse,
+                # which tends to mangle the bare song titles of '– Topic' uploads into an empty
+                # artist. Still written to the file below so a promoted audition exports clean ID3.
+                tags = TagSet(artist=seed_artist, title=seed_title)
+                log.info("track %s tags seeded from discovery: %s — %s",
+                         track_id, seed_artist, seed_title)
+            else:
+                try:
+                    # The channel/uploader is a hint: it's often the artist (esp. YouTube-Music
+                    # '<Artist> - Topic' uploads), so feeding it lets the model resolve a real
+                    # name for many otherwise-unparseable titles. The system prompt is whatever the
+                    # user last saved in the dashboard (falls back to the built-in default).
+                    tags = self._clean_tags(
+                        row["raw_title"], self.cfg,
+                        channel=row["channel"],
+                        system_prompt=self._librarian_prompt(),
+                    )
+                except librarian.TagValidationError as e:
+                    # Deterministic failure: the model can't parse this title into valid tags
+                    # (e.g. a bare/non-music title). Re-queuing it would hammer the LLM every
+                    # idle pass forever and block later tracks. Give up with the channel as the
+                    # artist (far better than 'Unknown Artist' for by-artist browsing) so the
+                    # track still gets a name + thumbnail art and leaves the enrich queue.
+                    tags = TagSet(artist=row["channel"] or "Unknown Artist", title=row["raw_title"])
+                    log.info("track %s: tags unfixable (%s); fallback artist=%r",
+                             track_id, e, tags.artist)
+                except PipelineError as e:  # transient (transport/shape) — retry on a later pass
+                    self._set(track_id, error_msg=f"tags: {e}")
+                    log.warning("track %s tag cleanup failed (will retry): %s", track_id, e)
             if tags is not None:
                 try:
                     self._write_tags(path, tags)

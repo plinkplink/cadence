@@ -551,7 +551,10 @@ def test_worker_threads_edited_prompt_into_cleanup(db, cfg):
         seen["prompt"] = system_prompt
         return TagSet(artist="A", title="B")
 
+    # artist/title null so the LLM clean branch runs (a seeded row would skip it — see R3 audition
+    # seeding); everything else marked done so _enrich exercises exactly the librarian branch.
     _insert(db, youtube_id="cleanmeaaaa", status="ready", tags_cleaned=0, raw_title="raw t",
+            artist=None, title=None,
             loudness_done=1, bpm=120.0, art_done=1, fingerprint="k", duration_sec=10.0,
             trim_start_sec=0.0, trim_end_sec=10.0)
     set_setting(db.conn(), LIBRARIAN_PROMPT_KEY, "CUSTOM PROMPT")

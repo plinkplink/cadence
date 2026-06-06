@@ -168,7 +168,10 @@ def _consume(
                 continue
             url = f"https://www.youtube.com/watch?v={vid}"
             try:
-                enqueue(db, url, source_kind="audition", discovered_via=via)
+                # Seed the row with the Last.fm names we searched for — the worker uses them
+                # directly instead of LLM-parsing the (often bare) YouTube title.
+                enqueue(db, url, source_kind="audition", discovered_via=via,
+                        artist=art, title=title)
             except ValueError:
                 result.skipped += 1
                 continue
