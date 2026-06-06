@@ -3,7 +3,46 @@
 Operational handoff between build sessions. The frozen design lives in [Cadence.md](Cadence.md);
 this file is the running log of "done / deferred / gotchas". Newest at top.
 
-## Dashboard polish + R1 follow-ups: COMPLETE — **NEXT SESSION = R5** (this session)
+## R5 — RECOMMENDATION ENGINE, harmonic BPM bands: COMPLETE — **NEXT SESSION = R2** (this session)
+
+Second phase of the discovery-engine build to land (order is R1→**R5**→R2→R3→R4; full design
+`~/.claude/plans/i-need-help-finding-elegant-newt.md`, Part A1 + Phase R5). Branch
+`recommender-r5-harmonic-bands` → PR **#17 merged** to `main` (tip `cc40b83`). Suite **88 pass /
+3 smoke deselected** (R5 added 3). All builder/config/UI — **no schema change** (membership stays
+frozen at save time, so R5 needed no migration, exactly as R1's handoff predicted).
+
+- **Harmonic match mode (the core).** `playlist.build_band_playlist` gained a keyword-only
+  `harmonic=False`. A track now fits a band if any factor in `_HARMONIC_FACTORS = (0.5, 1.0, 1.5,
+  2.0)` times its `bpm` lands in `[bpm_min, bpm_max]` — i.e. `bpm`, `bpm÷2`, `bpm×1.5`, `bpm×2`.
+  Exact mode is just `factors=(1.0,)`. **This opens the halftime/techno tempo zones from a
+  running-tempo library AND cancels librosa's octave error** (a 174-BPM track mis-tagged 87 still
+  matches a 170–190 band via ×2). The center-distance sort now ranks on the *best-fitting*
+  multiple (new `_band_distance` helper returns that distance, or `None` = ineligible). The greedy
+  fill + `played_seconds` trim accounting are unchanged. Refactor note: the BPM filter moved out of
+  SQL (was `bpm BETWEEN ? AND ?`) into Python so the multiples are evaluated in one place — fine at
+  library scale (~200 rows).
+- **Band presets (config-driven).** New `[bpm].presets` — a list of `{name, min, max, harmonic}`
+  stride→BPM zones from Part A1, with the four A1 defaults baked into `config.py`
+  (`_DEFAULT_PRESETS`) so an omitted key still populates the dropdown. Live `config.toml` and
+  `config.example.toml` both carry the documented presets. New `BandPreset` dataclass + a `presets`
+  field on `BPM` (a new **required** field — only constructed in `config.from_dict`, so nothing
+  else broke).
+- **API.** `GET /api/playlist/bands` serves the presets to the UI. `GET /api/playlist/preview`
+  gained a `harmonic: bool = False` query param (threaded to the builder, echoed back in the
+  response). `POST /api/playlists` is **unchanged** — it still stores a frozen `youtube_ids`
+  snapshot, so the harmonic flag is a *preview-time* concern only and never needs persisting
+  (no new `saved_playlists` column → no migration).
+- **UI.** Builder gained a **preset `<select>`** (picking one fills band + harmonic toggle) and a
+  **harmonic checkbox** (tooltip explains the ×0.5/×1.5/×2 widening). Presets load lazily on first
+  open of the Playlist tab (`loadPresets()`, cached in `bandPresets`). The build request passes
+  `harmonic`; everything downstream (save → `.m3u` on device) is unaffected.
+- **Verification deferred to hardware:** none new — R5 is desk-only selection logic. The Phase-4
+  M3U-on-FAT32 gate (b) is still the open hardware question, unchanged by R5.
+- **Next: R2** (LLM/Last.fm characterization — genre/subgenre/mood/`lastfm_tags`, distill notes
+  into `reason_tags`). The R1 columns for these already exist; R2 is the worker idle-enrichment
+  pass + a new `lastfm.py` read client. Then R3 (audition loop) → R4 (taste profile).
+
+## Dashboard polish + R1 follow-ups: COMPLETE — **NEXT SESSION = R5** (prior session)
 
 Three small PRs landed on `main` after R1 (#13), all merged: tip is `f93891a`. Suite **85 pass /
 3 smoke deselected** (R1 added 5, the cache fix added 1). All frontend/middleware — no schema or
