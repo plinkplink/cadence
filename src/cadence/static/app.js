@@ -247,6 +247,52 @@ $('#lightbox').addEventListener('click', () => $('#lightbox').classList.add('hid
 // --- combined editor: cover + audio + trim ----------------------------------
 
 let editId = null;
+// Editor title: "Artist — Title" with a hover pencil that swaps in two inline inputs + Save.
+function renderTitle(t) {
+  const artist = t.artist || '';
+  const title = t.title || t.raw_title || '';
+  const h3 = $('#edit-track');
+  h3.innerHTML =
+    `<span id="et-text">${esc(artist || '—')} — ${esc(title || '—')}</span>` +
+    `<button id="et-edit" class="icon" title="Edit artist / title">✎</button>`;
+  $('#et-edit').addEventListener('click', () => beginTitleEdit(t.id, artist, title));
+}
+
+function beginTitleEdit(id, artist, title) {
+  const h3 = $('#edit-track');
+  h3.innerHTML =
+    `<span class="et-form">` +
+    `<input id="et-artist" placeholder="artist"> — <input id="et-title" placeholder="title">` +
+    `<button id="et-save">Save</button>` +
+    `<button id="et-cancel" class="icon" title="Cancel">✕</button>` +
+    `</span>`;
+  $('#et-artist').value = artist;
+  $('#et-title').value = title;
+  $('#et-artist').focus();
+  $('#et-save').addEventListener('click', () => saveTitle(id));
+  $('#et-cancel').addEventListener('click', () => openEdit(id));   // reload to discard
+  h3.querySelectorAll('input').forEach((inp) => inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') saveTitle(id);
+    if (e.key === 'Escape') openEdit(id);
+  }));
+}
+
+async function saveTitle(id) {
+  const artist = $('#et-artist').value.trim();
+  const title = $('#et-title').value.trim();
+  if (!artist || !title) { toast('artist and title are required', true); return; }
+  try {
+    await api(`/api/tracks/${id}/tags`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ artist, title }),
+    });
+    toast('saved — re-fetching tags for the new name');
+    renderTitle({ id, artist, title });
+    loadLibrary();
+  } catch (e) { toast(`save: ${e.message}`, true); }
+}
+
 // R2 worker-derived attributes, read-only: "genre · subgenre · mood" + Last.fm crowd tags.
 function attrLine(t) {
   const desc = [t.genre, t.subgenre, t.mood].filter(Boolean).map(esc).join(' · ');
@@ -263,7 +309,7 @@ async function openEdit(id) {
   $('#fb-status').textContent = '';
   try {
     const t = await api(`/api/tracks/${id}`);
-    $('#edit-track').textContent = `${t.artist || ''} — ${t.title || t.raw_title || ''}`;
+    renderTitle(t);
     $('#edit-attrs').innerHTML = attrLine(t);
     $('#edit-art').onerror = () => { $('#edit-art').classList.add('no-art'); };
     $('#edit-art').classList.remove('no-art');

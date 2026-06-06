@@ -168,6 +168,14 @@ button.icon:hover { color: var(--fg); background: var(--panel-2); }
 .lf-tag { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
   padding: 1px 7px; font-size: 11px; }
 
+/* Editor title: inline artist/title edit with a hover pencil */
+#edit-track { display: flex; align-items: center; gap: 8px; }
+#et-edit { opacity: 0; transition: opacity 0.1s; font-size: 14px; }
+#edit-track:hover #et-edit { opacity: 1; }
+.et-form { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 14px; }
+.et-form input { font-size: 14px; padding: 4px 6px; }
+#et-save { padding: 4px 10px; font-size: 13px; }
+
 /* Combined editor modal */
 .edit-box { position: relative; min-width: 560px; max-width: 90vw; }
 .modal-x {
