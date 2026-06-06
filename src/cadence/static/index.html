@@ -10,23 +10,17 @@
   <header>
     <h1>Cadence</h1>
     <nav id="tabs">
-      <button data-tab="queue" class="active">Queue</button>
-      <button data-tab="library">Library</button>
+      <button data-tab="library" class="active">Library</button>
       <button data-tab="playlist">Playlist builder</button>
       <button data-tab="settings">Settings</button>
     </nav>
+    <div id="queue-readout" class="queue-readout" title="Queue status"></div>
     <button id="sync-now" title="Trigger a device sync">⟳ Sync now</button>
   </header>
 
   <main>
-    <!-- Queue -->
-    <section id="tab-queue" class="tab active">
-      <div id="queue-summary" class="cards"></div>
-      <p class="muted">Auto-refreshes every few seconds.</p>
-    </section>
-
     <!-- Library -->
-    <section id="tab-library" class="tab">
+    <section id="tab-library" class="tab active">
       <div class="filters">
         <input id="f-q" type="search" placeholder="search artist / title…">
         <select id="f-status">
@@ -46,8 +40,8 @@
         <span class="spacer"></span>
         <span id="storage" class="muted storage"></span>
         <span class="view-toggle">
-          <button id="view-list" class="active" title="List view">≣</button>
-          <button id="view-grid" title="Grid view">▦</button>
+          <button id="view-list" title="List view">≣</button>
+          <button id="view-grid" class="active" title="Grid view">▦</button>
         </span>
       </div>
 
@@ -107,13 +101,14 @@
 
   <div id="toast"></div>
 
-  <!-- Combined editor modal: cover art + audio preview + trim -->
+  <!-- Combined editor modal: cover art + audio preview + trim + feedback -->
   <div id="edit-modal" class="modal hidden">
     <div class="modal-box edit-box">
+      <button id="edit-cancel" class="modal-x" title="Close" aria-label="Close">×</button>
       <h3 id="edit-track">Edit track</h3>
       <div class="edit-grid">
         <div class="edit-cover">
-          <img id="edit-art" alt="cover" src="">
+          <img id="edit-art" alt="cover" src="" title="click to enlarge">
           <label class="filebtn">Replace cover…
             <input id="edit-art-file" type="file" accept="image/*" hidden>
           </label>
@@ -136,7 +131,6 @@
           <p id="trim-dur" class="muted"></p>
           <div>
             <button id="trim-save">Save trim</button>
-            <button id="edit-cancel" class="secondary">Close</button>
             <span id="trim-err" class="err"></span>
           </div>
 
@@ -152,10 +146,13 @@
           </div>
         </div>
       </div>
+      <div class="edit-footer">
+        <button id="edit-delete" class="danger" title="Delete this track">Delete track</button>
+      </div>
     </div>
   </div>
 
-  <!-- Cover lightbox (row/card click) -->
+  <!-- Cover lightbox (opened from the edit-modal cover) -->
   <div id="lightbox" class="modal hidden">
     <img id="lightbox-img" alt="cover" src="">
   </div>
