@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import art, discover, librarian, pipeline, playlist, sync
+from . import art, dedup, discover, librarian, pipeline, playlist, sync
 from .config import Config, load_config
 from .db import Database, get_setting, set_setting
 from .enqueue import enqueue
@@ -393,6 +393,20 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail=f"no track with id {track_id}")
+
+        # Uniqueness: reject a rename that would collide with another track's artist/title,
+        # using the same normalization as content-dedup (so it matches how dedup would judge a
+        # clash). We enforce this here instead of letting a re-dedup demote the row, so the user
+        # fixes the name up front rather than having a track silently turn into a 'duplicate'.
+        new_key = dedup.dedup_key(artist, title)
+        for other in conn.execute(
+            "SELECT id, artist, title FROM tracks WHERE id != ?", (track_id,)
+        ):
+            if dedup.dedup_key(other["artist"], other["title"]) == new_key:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"“{artist} — {title}” already exists (track {other['id']})",
+                )
 
         # Re-embed into the library file so the device export carries the correction. Best-effort:
         # a missing/odd file shouldn't block the DB correction (the row still drives the filename).

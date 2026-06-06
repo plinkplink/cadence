@@ -229,6 +229,32 @@ def test_set_tags_reembeds_into_library_file(client, tmp_path):
     assert audio["title"] == ["Archangel"]
 
 
+def test_set_tags_rejects_duplicate_artist_title(client):
+    """A rename that would collide with another track's artist/title is rejected (409), using the
+    same normalization as dedup — so a case/punctuation variant still clashes."""
+    _insert(client.db, youtube_id="originaltrk", artist="Aphex Twin", title="Xtal")
+    other = _insert(client.db, youtube_id="othertrackk", artist="Boards of Canada", title="Roygbiv")
+
+    # exact clash
+    resp = client.post(f"/api/tracks/{other}/tags", json={"artist": "Aphex Twin", "title": "Xtal"})
+    assert resp.status_code == 409
+    # normalized clash (different case/punctuation folds to the same key)
+    resp = client.post(f"/api/tracks/{other}/tags", json={"artist": "APHEX TWIN", "title": "Xtal!!!"})
+    assert resp.status_code == 409
+    # the row was not modified by the rejected calls
+    row = client.db.conn().execute("SELECT artist, title FROM tracks WHERE id = ?", (other,)).fetchone()
+    assert (row["artist"], row["title"]) == ("Boards of Canada", "Roygbiv")
+
+
+def test_set_tags_allows_recapitalizing_same_track(client):
+    """Re-saving the same track (self is excluded) is fine — e.g. just fixing capitalization."""
+    tid = _insert(client.db, youtube_id="selfedittrk", artist="aphex twin", title="xtal")
+    resp = client.post(f"/api/tracks/{tid}/tags", json={"artist": "Aphex Twin", "title": "Xtal"})
+    assert resp.status_code == 200
+    row = client.db.conn().execute("SELECT artist, title FROM tracks WHERE id = ?", (tid,)).fetchone()
+    assert (row["artist"], row["title"]) == ("Aphex Twin", "Xtal")
+
+
 def test_set_tags_rejects_empty_and_unknown(client):
     tid = _insert(client.db, youtube_id="emptytagss")
     assert client.post(f"/api/tracks/{tid}/tags", json={"artist": "  ", "title": "x"}).status_code == 400
