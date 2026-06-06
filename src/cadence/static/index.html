@@ -11,6 +11,7 @@
     <h1>Cadence</h1>
     <nav id="tabs">
       <button data-tab="library" class="active">Library</button>
+      <button data-tab="audition">Audition</button>
       <button data-tab="playlist">Playlist builder</button>
       <button data-tab="settings">Settings</button>
     </nav>
@@ -64,6 +65,18 @@
       </table>
 
       <div id="lib-grid" class="grid hidden"></div>
+    </section>
+
+    <!-- Audition (R3 discovery loop) -->
+    <section id="tab-audition" class="tab">
+      <div class="filters">
+        <button id="aud-refill" title="Pull fresh candidates from your liked artists (Last.fm → YouTube)">↻ Refill audition queue</button>
+        <span id="aud-count" class="muted"></span>
+        <span class="spacer"></span>
+        <span class="muted">Preview starts at the drop. 👍/🔥 keeps it (joins your library &amp; syncs); 👎 drops it.</span>
+      </div>
+      <div id="aud-grid" class="grid"></div>
+      <p id="aud-empty" class="muted hidden">No auditions waiting. Rate a few tracks 👍/🔥 in your library, then hit <b>Refill</b> to pull similar artists.</p>
     </section>
 
     <!-- Playlist builder -->

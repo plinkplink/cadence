@@ -104,6 +104,29 @@ def test_detect_silence_trim_no_silence_returns_full_window(tmp_path, cfg):
     assert end == pytest.approx(dur, abs=0.3)      # plays to the end
 
 
+# ---- R3 drop detection: real librosa RMS on a known buildup ------------------
+
+def test_detect_drop_finds_the_energy_jump(tmp_path):
+    wav = tmp_path / "buildup.wav"
+    _write_wav(wav, [(4.0, False), (5.0, True)])   # 4s quiet intro, then the drop
+    start = pipeline.detect_drop(wav)
+    assert start == pytest.approx(4.0, abs=0.5)    # lands on the onset, not the smeared average
+
+
+def test_detect_drop_loud_from_start_is_near_zero(tmp_path):
+    wav = tmp_path / "loud.wav"
+    _write_wav(wav, [(6.0, True)])                 # energetic from the first bar
+    assert pipeline.detect_drop(wav) == pytest.approx(0.0, abs=0.5)
+
+
+def test_detect_drop_skips_a_brief_intro_blip(tmp_path):
+    # A short stab, then quiet, then the real sustained drop — the sustain check must skip the stab.
+    wav = tmp_path / "blip.wav"
+    _write_wav(wav, [(0.3, True), (3.5, False), (5.0, True)])
+    start = pipeline.detect_drop(wav)
+    assert start == pytest.approx(3.8, abs=0.6)
+
+
 # ---- the gate: ready track gets trim points, persisted + idempotent ----------
 
 def test_enrichment_populates_trim_points(db, cfg, fixture_audio):

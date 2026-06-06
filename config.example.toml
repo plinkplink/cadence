@@ -27,9 +27,25 @@ gateway_token = ""          # optional; only if you front Ollama with an auth pr
 # Last.fm read API (R2 characterization → crowd `lastfm_tags`). The API key is a SECRET and is
 # NOT set here — put it in a gitignored `.env` at the project root as `LASTFM_API_KEY=...`
 # (get one at https://www.last.fm/api/account/create). The pass runs only when a key is present.
-enabled  = true
-num_tags = 8                # top-N crowd tags to keep per track
+enabled        = true
+num_tags       = 8          # top-N crowd tags to keep per track
+num_similar    = 12         # top-N similar artists per liked seed (R3 candidate expansion)
+num_top_tracks = 2          # top-N tracks per similar artist to audition (R3)
 # base_url = "https://ws.audioscrobbler.com/2.0/"   # override only if proxying
+
+[discovery]
+# R3 audition loop: turn 👍/🔥 ratings into new tracks to audition. Candidates come from Last.fm
+# similar-artists (v1's only source — needs `[lastfm]` enabled + a key), are resolved to YouTube
+# via yt-dlp `ytsearch`, and auto-enqueued as `source_kind='audition'` (kept off the device until
+# you rate one up in the Audition tab). Off by default — flip `enabled` once you have a few likes.
+enabled        = false
+auto_refill    = true       # worker tops the queue up when idle and unrated auditions < low_water_mark
+low_water_mark = 12         # refill threshold (unrated audition count)
+refill_batch   = 15         # max candidates enqueued per refill run (bounds disk/download churn)
+ytsearch_count = 3          # yt-dlp ytsearchN fan when resolving a candidate "artist title" to a video
+cache_ttl_days = 7          # how long to cache a seed's similar-artist list before re-querying Last.fm
+cooldown_sec   = 1800       # min seconds between worker auto-refills (backstop against dry-run churn)
+blocklist      = []         # artist names to never audition, e.g. ["Taylor Swift"] (the mainstream guard)
 
 [bpm]
 default_band = [165, 175]  # running cadence target (Phase 2)

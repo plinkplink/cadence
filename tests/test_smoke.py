@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from cadence import pipeline
+from cadence import lastfm, pipeline
 from cadence.config import load_config
 from cadence.enqueue import enqueue
 from cadence.worker import Worker
@@ -72,6 +72,9 @@ def test_real_enrichment_end_to_end(db, cfg):
     # Phase 3: auto-silence-trim stored concrete bounds (measure-only; cut at Phase 4 export)
     assert row["trim_start_sec"] is not None and row["trim_end_sec"] is not None
     assert 0.0 <= row["trim_start_sec"] < row["trim_end_sec"]
+    # R3: drop detection set a preview start within the clip (real librosa or heuristic fallback)
+    assert row["preview_start_sec"] is not None
+    assert 0.0 <= row["preview_start_sec"] <= row["duration_sec"]
 
 
 @pytest.mark.smoke
@@ -80,3 +83,26 @@ def test_real_playlist_expand(cfg):
     urls = pipeline.expand_playlist(PLAYLIST_SMOKE_URL, cfg)
     assert len(urls) >= 2
     assert all("watch?v=" in u for u in urls)
+
+
+@pytest.mark.smoke
+def test_real_ytsearch_resolve(cfg):
+    """R3 gate (b): a free-text query resolves to a real 11-char YouTube id via yt-dlp search."""
+    vid = pipeline.resolve_youtube_id("Rick Astley Never Gonna Give You Up", cfg)
+    assert vid and len(vid) == 11
+
+
+@pytest.mark.smoke
+def test_real_lastfm_similar_and_top_tracks(cfg):
+    """R3 gate (b): real Last.fm getSimilar + getTopTracks for a known artist.
+
+    Needs a real Last.fm key in the project `.env` (LASTFM_API_KEY); skipped if absent. Uses the
+    real [lastfm] config (the conftest cfg disables it for isolation) over the throwaway db/library.
+    """
+    real = replace(cfg, lastfm=load_config().lastfm)
+    if not real.lastfm.active:
+        pytest.skip("no Last.fm key configured (.env LASTFM_API_KEY)")
+    sims = lastfm.similar_artists("Noisia", real)
+    assert sims and isinstance(sims, list)          # completed query, real neighbours
+    tracks = lastfm.top_tracks(sims[0], real)
+    assert isinstance(tracks, list)                 # best-effort; may be empty for an obscure artist

@@ -57,6 +57,7 @@ $$('#tabs button').forEach((btn) => btn.addEventListener('click', () => {
   const tab = btn.dataset.tab;
   $$('.tab').forEach((s) => s.classList.toggle('active', s.id === `tab-${tab}`));
   if (tab === 'library') loadLibrary();
+  if (tab === 'audition') loadAuditions();
   if (tab === 'playlist') { if (!bandPresets.length) loadPresets(); loadSaved(); }
   if (tab === 'settings') loadPrompt();
 }));
@@ -357,6 +358,81 @@ $('#edit-art-file').addEventListener('change', async (e) => {
     loadLibrary();
   } catch (err) { toast(`cover: ${err.message}`, true); }
   e.target.value = '';
+});
+
+// --- audition loop (R3 discovery) -------------------------------------------
+
+let audTracks = [];
+
+async function loadAuditions() {
+  try {
+    // Unrated auditions only: hide_downvoted drops the ones you've dropped; a kept (upvoted)
+    // track is promoted to source_kind='manual' server-side, so it leaves this list too.
+    const data = await api('/api/tracks?source_kind=audition&hide_downvoted=1');
+    audTracks = data.tracks;
+    $('#aud-count').textContent = audTracks.length ? `${audTracks.length} waiting` : '';
+    renderAuditions();
+  } catch (e) { toast(`auditions: ${e.message}`, true); }
+}
+
+// "lastfm:similar:Noisia" -> "via Noisia · Last.fm"
+function provenance(via) {
+  if (!via) return '';
+  const p = String(via).split(':');
+  if (p[0] === 'lastfm' && p[1] === 'similar' && p[2]) return `via ${esc(p.slice(2).join(':'))} · Last.fm`;
+  return esc(via);
+}
+
+function renderAuditions() {
+  $('#aud-empty').classList.toggle('hidden', audTracks.length > 0);
+  $('#aud-grid').innerHTML = audTracks.map((t) => {
+    const start = Number(t.preview_start_sec || 0);
+    const frag = start > 0 ? `#t=${start.toFixed(2)}` : '';   // media fragment: play from the drop
+    return `
+    <div class="track-card aud-card" data-id="${t.id}">
+      <div class="cover" style="background-image:url('${artUrl(t.id)}')"></div>
+      <div class="meta">
+        <div class="t" title="${esc(t.title || '')}">${esc(t.title || t.raw_title || '')}</div>
+        <div class="a muted" title="${esc(t.artist || '')}">${esc(t.artist || t.channel || '')}</div>
+        <div class="facts muted">${fmt1(t.bpm)} bpm · ${fmtDur(t.duration_sec)}${start > 0 ? ` · drop @ ${fmtDur(start)}` : ''}</div>
+        <div class="prov muted">${provenance(t.discovered_via)}</div>
+        <audio class="aud-audio" controls preload="none" src="/api/tracks/${t.id}/audio${frag}"></audio>
+        <div class="card-fb">${feedbackButtons(t)}</div>
+      </div>
+    </div>`;
+  }).join('');
+  // Wire only the feedback buttons — an audition card has no editor (the body click is inert).
+  $$('#aud-grid [data-fb]').forEach((b) => b.addEventListener('click', (e) => {
+    e.stopPropagation();
+    auditionFeedback(b.closest('.fb').dataset.id, Number(b.dataset.fb));
+  }));
+}
+
+async function auditionFeedback(id, value) {
+  const t = audTracks.find((x) => String(x.id) === String(id));
+  const next = (t && t.feedback === value) ? null : value;
+  try {
+    const res = await api(`/api/tracks/${id}/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ feedback: next, reason_tags: (t && t.reason_tags) || [], notes: (t && t.notes) || null }),
+    });
+    if (res && res.promoted) toast('kept — added to your library, syncs to the player');
+    else if (next === -1) toast('dropped');
+    else toast(next == null ? 'rating cleared' : 'saved');
+    loadAuditions();   // promoted/dropped cards leave the queue on reload
+  } catch (e) { toast(`feedback: ${e.message}`, true); }
+}
+
+$('#aud-refill').addEventListener('click', async () => {
+  const btn = $('#aud-refill');
+  btn.disabled = true; btn.textContent = '↻ Refilling…';
+  try {
+    const r = await api('/api/discover/refill', { method: 'POST' });
+    toast(`refill: +${r.enqueued} new (${r.candidates} candidates from ${r.seeds} liked artists)`);
+    loadAuditions();
+  } catch (e) { toast(`refill: ${e.message}`, true); }
+  finally { btn.disabled = false; btn.textContent = '↻ Refill audition queue'; }
 });
 
 // --- playlist builder --------------------------------------------------------

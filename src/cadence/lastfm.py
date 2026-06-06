@@ -1,17 +1,24 @@
-"""Last.fm read API — crowd tags for a track's artist (§ recommendation engine R2).
+"""Last.fm read API — crowd tags + the R3 candidate-source calls.
 
-Read-only enrichment: given a cleaned artist name, fetch Last.fm's top crowd tags
-(`artist.getTopTags`) to populate `lastfm_tags`, the descriptive signal R3's candidate
-generator and R4's taste profile lean on.
+Read-only enrichment and discovery:
 
-Mirrors `art.py`'s shape exactly:
+- `top_tags` (R2): given a cleaned artist name, fetch Last.fm's top crowd tags
+  (`artist.getTopTags`) to populate `lastfm_tags`.
+- `similar_artists` / `top_tracks` (R3): expand a *liked* artist into similar artists
+  (`artist.getSimilar`) and pull each one's signature tracks (`artist.getTopTracks`) — the raw
+  material the audition loop resolves to YouTube and enqueues.
 
-- `top_tags` is the *network* contact behind an injectable `HttpGet` seam so the gate test
-  stays offline. Best-effort: every transport/shape error is swallowed to `[]` so a transient
-  failure just means "no tags this pass, retry later" — never a crash.
+Mirrors `art.py`'s shape: every call goes through an injectable `HttpGet` seam so the gate test
+stays offline. The two return contracts differ deliberately:
 
-The API key is a secret resolved from `.env` (`config.LastFM.api_key`); the worker only calls
-this when `cfg.lastfm.active` (enabled AND a key present), so an unconfigured install is silent.
+- Best-effort `list[str]` (`top_tags`, `top_tracks`): any transport/shape error → `[]` ("nothing
+  this pass").
+- `list | None` (`similar_artists`): a *completed* query returns a list (even empty); only a
+  transient HTTP failure returns `None` — so the discovery cache can store a real (empty) result
+  but decline to cache a failure (same empty-vs-failed lesson as the R2 `lastfm_done` flag).
+
+The API key is a secret resolved from `.env` (`config.LastFM.api_key`); callers only hit the
+network when `cfg.lastfm.active` (enabled AND a key present), so an unconfigured install is silent.
 """
 
 from __future__ import annotations
@@ -62,6 +69,74 @@ def top_tags(artist: str, cfg: Config, *, http_get: HttpGet | None = None) -> li
         if name:
             names.append(name)
     return names[: cfg.lastfm.num_tags]
+
+
+def similar_artists(
+    artist: str, cfg: Config, *, http_get: HttpGet | None = None
+) -> list[str] | None:
+    """Similar artists to `artist` (`artist.getSimilar`), capped at `cfg.lastfm.num_similar`.
+
+    Returns the artist names ordered by Last.fm's match score. The `list | None` contract is the
+    point: a completed query returns a list (possibly empty — a niche artist may have no similars),
+    `None` flags a transient transport/shape failure so the caller's cache won't store it. Names
+    keep their original casing (they feed a `ytsearch` query, not a key)."""
+    if not artist or not cfg.lastfm.api_key:
+        return []
+    get = http_get or _http_get
+
+    params = {
+        "method": "artist.getSimilar",
+        "artist": artist,
+        "api_key": cfg.lastfm.api_key,
+        "format": "json",
+        "autocorrect": "1",
+        "limit": cfg.lastfm.num_similar,
+    }
+    raw = get(cfg.lastfm.base_url, params=params)
+    if not raw:
+        return None  # transport failure (None body) — distinct from "no similar artists"
+    try:
+        entries = json.loads(raw).get("similarartists", {}).get("artist", [])
+    except (ValueError, KeyError, AttributeError) as e:
+        log.debug("Last.fm getSimilar failed for %s: %s", artist, e)
+        return None
+    names = []
+    for entry in entries:
+        name = (entry.get("name") or "").strip() if isinstance(entry, dict) else ""
+        if name:
+            names.append(name)
+    return names[: cfg.lastfm.num_similar]
+
+
+def top_tracks(artist: str, cfg: Config, *, http_get: HttpGet | None = None) -> list[str]:
+    """Best-effort signature track titles for `artist` (`artist.getTopTracks`), capped at
+    `cfg.lastfm.num_top_tracks`. `[]` on any failure (best-effort, like `top_tags`)."""
+    if not artist or not cfg.lastfm.api_key:
+        return []
+    get = http_get or _http_get
+
+    params = {
+        "method": "artist.getTopTracks",
+        "artist": artist,
+        "api_key": cfg.lastfm.api_key,
+        "format": "json",
+        "autocorrect": "1",
+        "limit": cfg.lastfm.num_top_tracks,
+    }
+    try:
+        raw = get(cfg.lastfm.base_url, params=params)
+        if not raw:
+            return []
+        tracks = json.loads(raw).get("toptracks", {}).get("track", [])
+    except (ValueError, KeyError, AttributeError) as e:
+        log.debug("Last.fm getTopTracks failed for %s: %s", artist, e)
+        return []
+    titles = []
+    for track in tracks:
+        name = (track.get("name") or "").strip() if isinstance(track, dict) else ""
+        if name:
+            titles.append(name)
+    return titles[: cfg.lastfm.num_top_tracks]
 
 
 def _http_get(url: str, *, params: dict | None = None) -> bytes | None:

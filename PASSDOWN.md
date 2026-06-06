@@ -3,7 +3,79 @@
 Operational handoff between build sessions. The frozen design lives in [Cadence.md](Cadence.md);
 this file is the running log of "done / deferred / gotchas". Newest at top.
 
-## R2 — RECOMMENDATION ENGINE, characterize tracks (LLM + Last.fm): COMPLETE — **NEXT SESSION = R3** (this session)
+## R3 — RECOMMENDATION ENGINE, audition loop (Last.fm-only source): COMPLETE — **NEXT SESSION = R3 follow-up (scrapers) → R4** (this session)
+
+Fourth phase of the discovery-engine build (order R1→R5→R2→**R3**→R4; full design
+`~/.claude/plans/i-need-help-finding-elegant-newt.md`, Phase R3). Branch `recommender-r3-audition`
+off `main` (tip `f034c02`) → PR **#21**. Suite **133 pass / 5 smoke deselected** (R3 added 18 unit +
+2 smoke). The payoff phase: 👍/🔥 ratings now generate *new* tracks to audition, previewed from the
+drop. **Per the user's slice decision, this PR ships the full loop with Last.fm as the ONLY candidate
+source** — the fragile Bandcamp/RYM + 1001tracklists scrapers are deferred to an R3 follow-up PR.
+All R3 columns already existed (R1 migrated them); **no schema migration** beyond one new additive
+table. Verified live end-to-end on the box: seeding "Noisia" pulled 4 real audition candidates from
+similar artists → resolved to real YouTube ids → enqueued with provenance.
+
+- **`discover.py` (new) — the candidate generator.** `refill_auditions(db, cfg, *, resolve, similar,
+  top_tracks)` (seams injected, default suite offline). Flow per seed (a distinct cleaned `artist`
+  from a `feedback IN (1,2)` track, 🔥 first): `similar_artists` (cached) → each new similar artist →
+  `top_tracks` → `resolve_youtube_id("artist title")` → `enqueue(source_kind='audition',
+  discovered_via='lastfm:similar:<seed>')`. Bounded by `[discovery].refill_batch`. **Mainstream
+  guard:** drops blocklisted ∪ downvoted (`feedback=-1`) ∪ `too_poppy`-tagged artists before resolve.
+  Ids already in the DB are skipped (no re-pull; dedup/archive are a second backstop). Also exports
+  `count_unrated_auditions(db)` (the worker's low-water gauge — counts unrated auditions in any live
+  state so a refill isn't re-triggered mid-download).
+- **`lastfm.py` — two new calls + a cache.** `similar_artists` (`artist.getSimilar`) returns
+  **`list | None`** — a completed query (even empty) is a list, only a transient HTTP failure is
+  `None`, so the cache stores real empties but never poisons on a failure (same empty-vs-failed lesson
+  as R2's `lastfm_done`). `top_tracks` (`artist.getTopTracks`) is best-effort `list` like `top_tags`.
+  New additive table **`lastfm_similar_cache(artist PK, similar JSON, fetched_at)`** (the cache
+  deferred from R2), TTL-checked via `[discovery].cache_ttl_days`.
+- **`pipeline.py` — drop detection + YouTube resolve.** `detect_drop(path)` (mirrors `detect_bpm`'s
+  ffmpeg-decode→librosa): first RMS frame clearing `_DROP_FRAC` (0.55) of peak that **stays**
+  energetic for `_DROP_SUSTAIN_S` (3 s) — the sustain check skips brief intro blips and lands on the
+  real onset (verified on synthesized silence→tone WAVs). Raises `PipelineError` when inconclusive →
+  worker falls back to `max(trim_start, 0.25·duration)`. `resolve_youtube_id(query, cfg, *, run)`
+  wraps `yt-dlp "ytsearchN:…" --flat-playlist --print id` (swallows failures to `None` so one dud
+  doesn't sink a batch).
+- **`worker.py` — drop pass + low-water auto-refill.** Added `preview_start_sec IS NULL` to the
+  `_claim_enrichable` predicate/SELECT + a `_detect_drop` seam + an `_enrich` block (the heuristic
+  fallback means the flag ALWAYS settles in one pass — never requeues). New `_maybe_refill_auditions`
+  runs **only when fully idle** (after both claim methods miss): if discovery+Last.fm configured,
+  `auto_refill` on, cooldown elapsed, and `count_unrated_auditions < low_water_mark`, it refills. The
+  cooldown timestamp is stamped **before** the run so even a dry refill holds off the next attempt
+  (backstop against hammering Last.fm/yt-dlp when discovery is tapped out).
+- **`app.py` — refill endpoint + promotion.** `POST /api/discover/refill` (sync `def` → threadpool;
+  **503** when discovery/Last.fm unconfigured) calls `refill_auditions` + `worker.notify()`. The
+  feedback handler now **promotes**: an up/🔥 (1/2) rating on an `audition` track flips it to
+  `source_kind='manual'` (the verdict that moves it into the device keep-set; downvote/unrated stay
+  auditions, off-device, retained as signal). **Still no `updated_at` bump** — the device file doesn't
+  exist yet, so the next reconcile exports it as a missing file. Response gained `source_kind` +
+  `promoted`. `_TRACK_COLUMNS` gained `discovered_via`/`preview_start_sec`.
+- **`enqueue.py` — provenance params.** `enqueue(db, url, *, source_kind='manual',
+  discovered_via=None)` — set on INSERT only, so a re-enqueue of an existing track keeps its original
+  provenance (a manual track re-surfaced by discovery is never silently demoted to an audition).
+  `/enqueue` + `/enqueue_playlist` callers unchanged (defaults). §11 single-insert invariant intact.
+- **UI — Audition tab** (`index.html`/`app.js`/`style.css`). New tab loads
+  `/api/tracks?source_kind=audition&hide_downvoted=1`; cards reuse `feedbackButtons` + a provenance
+  line ("via Noisia · Last.fm") + an inline `<audio>` whose **`#t=<preview_start_sec>` media fragment
+  plays from the drop**. 👍/🔥 promotes (card leaves on reload, toast "kept — added to your library");
+  👎 drops it (hidden). A "↻ Refill audition queue" button POSTs the refill and toasts the counts.
+- **`config.py` — `[discovery]` section** (all defaulted, additive): `enabled`/`auto_refill`/
+  `low_water_mark`/`refill_batch`/`ytsearch_count`/`cache_ttl_days`/`cooldown_sec`/`blocklist`. New
+  `[lastfm]` keys `num_similar`/`num_top_tracks`. ⚠️ **Live `config.toml` has `[discovery] enabled =
+  true, auto_refill = true`** — so on the next `sudo systemctl restart cadence` the worker will, when
+  idle, start auto-pulling auditions from your liked artists (needs a few 👍/🔥 ratings to have seeds;
+  with none, `_liked_artists` is empty and it no-ops). Set `enabled = false` to disable.
+- **⚠️ Deploy:** `sudo systemctl restart cadence` picks up the code + creates `lastfm_similar_cache`
+  + runs the drop-detection backfill (one idle librosa pass over the existing ~196 tracks to populate
+  `preview_start_sec` — serial, a few sec each, self-throttling). Discovery resolves need yt-dlp on
+  PATH (already true under systemd).
+- **Next: R3 follow-up** — Bandcamp/RYM tag-page + 1001tracklists scrapers as additional
+  `discover.py` sources (the fragile HTML-scraping half, deliberately split out). Then **R4** (taste
+  profile in `settings` + `candidate_score` ranking of the audition queue — discovery is currently
+  unranked, recency-bounded by `refill_batch`).
+
+## R2 — RECOMMENDATION ENGINE, characterize tracks (LLM + Last.fm): COMPLETE — **NEXT SESSION = R3** (prior session)
 
 Third phase of the discovery-engine build to land (order R1→R5→**R2**→R3→R4; full design
 `~/.claude/plans/i-need-help-finding-elegant-newt.md`, Phase R2). Branch
