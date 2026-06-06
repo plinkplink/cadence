@@ -59,7 +59,7 @@ $$('#tabs button').forEach((btn) => btn.addEventListener('click', () => {
   if (tab === 'library') loadLibrary();
   if (tab === 'audition') loadAuditions();
   if (tab === 'playlist') { if (!bandPresets.length) loadPresets(); loadSaved(); }
-  if (tab === 'settings') loadPrompt();
+  if (tab === 'settings') { loadPrompt(); loadTaste(); }
 }));
 
 // --- queue (compact header read-out, auto-refreshed) -------------------------
@@ -569,6 +569,37 @@ async function loadSaved() {
     }));
   } catch (e) { toast(`playlists: ${e.message}`, true); }
 }
+
+// --- settings: taste profile (R4a, read-only) --------------------------------
+
+function renderWeights(weights, kind) {
+  const items = Object.entries(weights || {}).sort((a, b) => b[1] - a[1]);
+  if (!items.length) return '';
+  const chips = items.map(([k, v]) =>
+    `<span class="weight ${v >= 0 ? 'pos' : 'neg'}">${esc(k)} ${v >= 0 ? '+' : ''}${esc(v)}</span>`
+  ).join('');
+  return `<div class="weight-group"><span class="muted">${esc(kind)}</span> ${chips}</div>`;
+}
+
+async function loadTaste() {
+  try {
+    const d = await api('/api/settings/taste-profile');
+    $('#taste-prose').textContent = d.profile_md || 'No profile yet.';
+    $('#taste-weights').innerHTML =
+      renderWeights(d.tag_weights, 'tags') + renderWeights(d.artist_weights, 'artists');
+    $('#taste-meta').textContent =
+      (d.has_profile ? '' : '(not built yet) ') + `· ${d.ratings_since_profile} new rating(s) since last build`;
+  } catch (e) { toast(`taste: ${e.message}`, true); }
+}
+$('#taste-rebuild').addEventListener('click', async () => {
+  $('#taste-status').textContent = 'rebuilding…';
+  try {
+    await api('/api/settings/taste-profile/rebuild', { method: 'POST' });
+    $('#taste-status').textContent = 'rebuilt';
+    toast('taste profile rebuilt');
+    loadTaste();
+  } catch (e) { $('#taste-status').textContent = ''; toast(`taste: ${e.message}`, true); }
+});
 
 // --- settings: librarian prompt ---------------------------------------------
 

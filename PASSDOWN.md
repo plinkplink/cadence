@@ -7,53 +7,48 @@ the standing contracts/gotchas that still bite, and open deferred work. Compress
 
 ---
 
-## NOW / NEXT — R4: recommendation engine, taste profile + ranking
+## NOW / NEXT — R4b: candidate_score ranking (rank the audition queue by taste)
 
-**Base:** `main` @ `d3a752e` (PR #22 merged). Suite **144 pass / 5 smoke deselected**. R4 is the
-last recommendation-engine phase (R1→R5→R2→R3→R3-followup all shipped). Full design:
-`~/.claude/plans/i-need-help-finding-elegant-newt.md`, Phase R4.
+**Base:** branch off `main` once PR #26 (R4a) merges — R4a tip is `82a1ad7`. Suite **162 pass / 5
+smoke deselected**. R4b is the second of R4's two chunks and the last *core* recommendation phase
+(R1→R5→R2→R3→R3-followup→**R4a** all shipped). Full design:
+`~/.claude/plans/i-need-help-finding-elegant-newt.md`, Phase R4. R4 is the **multiplier** (it
+ranks/filters whatever the sources surface); keep it **source-agnostic + provenance-aware** so new
+sources drop into the #22 round-robin and immediately get ranked.
 
-**What R4 is:** a taste profile + `candidate_score` so the audition queue is *ranked by taste*
-instead of recency. R4 is the **multiplier** (it ranks/filters whatever the sources surface);
-candidate sources are the inputs. Build it **source-agnostic + provenance-aware** so new sources
-drop into the #22 round-robin and immediately get ranked.
+**R4a is done — R4b consumes it.** R4a built the taste profile in `settings`: `taste_profile_md`
+(prose) + `taste_weights_json` = `{"tag_weights": {...}, "artist_weights": {...}}` (signed,
+normalized to [-1, 1], keys lowercased) + a `ratings_since_profile` counter. Read it with
+**`taste.load_profile(conn)`** → dict with `tag_weights`/`artist_weights` already sanitized. The
+weights namespace: tag_weights covers crowd `lastfm_tags` + LLM `subgenre`/`genre`/`mood` tokens;
+artist_weights covers artist names. Tokens are normalized via `taste._norm` (casefold + collapse
+ws) — score a candidate by normalizing *its* tags/artist the same way and summing the lookups.
 
-**Source strategy (decided 2026-06-06, with live API checks):** YouTube killed
-`relatedToVideoId` (Aug 2023) and Spotify deprecated Recommendations/Related/Audio-Features for
-new apps (Nov 2024) — both dead ends; scraping their recs = the Cloudflare/JS fragility we already
-rejected. **Decision: build R4 first on the current Last.fm sources, then add ListenBrainz** (CC0,
-free, a *structurally different* collaborative graph — the real fix for the Last.fm echo-chamber)
-as the next R3-followup-style chunk. Deezer (open API, related-artists) is the fallback if LB
-underwhelms. Drop YouTube/Spotify. ListenBrainz: similar-artists labs API + LB radio (seed by
-artist *or* tag) + CF recs, JSPF output (`listenbrainz.readthedocs.io`).
-
-**Plan — two shippable chunks (one branch+PR each):**
-
-- **R4a — Taste profile** (`recommender-r4a-taste-profile`). Store in the `settings` k/v table
-  (reuse the editable-prompt pattern): `taste_profile_md` (LLM prose, human-readable) +
-  `taste_weights_json` (structured signed weights per tag/artist/subgenre) + a
-  `ratings_since_profile` counter. **Weights are LLM-driven** (user's call) via structured output +
-  `librarian._validate_retry` + a new `TasteProfile` Pydantic model — **but with a deterministic
-  floor:** if Ollama is down or output fails validation terminally, fall back to a deterministic
-  aggregation (extend the `_liked_tags` signed vector already in `discover.py`: 🔥×2 / 👍×1 / 👎
-  negative) so a profile *always* exists and scoring never goes dead. Refresh on the worker idle
-  tier when `ratings_since_profile >= [discovery].profile_refresh_every_n`; the feedback endpoint
-  increments the counter (**still no `updated_at` bump**). Read-only profile panel in settings UI.
-- **R4b — candidate_score ranking** (`recommender-r4b-ranking`). Scoring fn in `discover.py`:
-  `score = Σ tag/artist/subgenre weight − disliked + harmonic-BPM-fit bonus + novelty bonus`,
-  written to the **already-migrated `candidate_score` column** (R1 reserved it — no migration).
-  *Sequencing subtlety:* auditions have no `bpm` until the worker enriches them, so the
-  harmonic-fit term is applied in a **post-enrichment recompute**, not at enqueue. Harmonic-fit
-  reuses R5's `_HARMONIC_FACTORS`/band logic against the user's dominant tempo bands; novelty
-  rewards under-represented tags/subgenres (the counter-echo-chamber lever). Order the audition
-  tab + `/api/tracks?source_kind=audition` by `candidate_score DESC`; refill drops sub-threshold
-  junk; UI shows a "why" line. Config additive/defaulted.
+**What R4b is** (`recommender-r4b-ranking`): a scoring fn in `discover.py`:
+`score = Σ tag_weight(candidate tags) + artist_weight(candidate artist) − disliked + harmonic-BPM-
+fit bonus + novelty bonus`, written to the **already-migrated `candidate_score` column** (R1
+reserved it — no migration).
+- *Sequencing subtlety:* auditions have no `bpm` until the worker enriches them, so the
+  harmonic-fit term is a **post-enrichment recompute** (a worker idle pass / done-flag), not
+  applied at enqueue. Harmonic-fit reuses R5's `_HARMONIC_FACTORS`/band logic against the user's
+  dominant tempo bands.
+- Novelty rewards under-represented tags/subgenres (the counter-echo-chamber lever).
+- Order the audition tab + `/api/tracks?source_kind=audition` by `candidate_score DESC`; refill
+  drops sub-threshold junk; UI shows a "why" line. Config additive/defaulted.
 - **Tests:** scoring stays **deterministically testable** — inject a fixed `taste_weights_json`
-  blob and assert ranking, independent of the (non-deterministic) LLM that produced it. Mock LLM
-  for the profile build; smoke for live profile→score.
+  blob (the exact shape R4a stores) and assert ranking, independent of the LLM. Smoke for live
+  profile→score.
 
-**⚠️ Before over-investing:** the real gate on *felt* usefulness is **signal volume** — ranking
-and profiles only bite with enough 👍/🔥/👎 + queue depth. Sanity-check the live DB's rating count.
+**Then:** ListenBrainz candidate source (the planned post-R4 chunk — see Deferred). YouTube/Spotify
+rec APIs are closed (dead); Deezer is the LB fallback.
+
+**Signal volume (checked 2026-06-06):** live DB has **52 rated tracks** (11 👍 / 12 🔥 / 29 👎) over
+242 total — enough for ranking to bite. The R4a live smoke produced a coherent profile from it.
+
+**⚠️ R4a deploy still pending:** the running service is on the pre-R4a build. Needs `sudo systemctl
+restart cadence` (the agent can't — sudoers only allows the sync oneshot; the user must run it).
+The R4a profile settings rows are already written to the live DB (from the smoke), so the Settings
+panel populates on restart.
 
 ---
 
@@ -181,6 +176,15 @@ and profiles only bite with enough 👍/🔥/👎 + queue depth. Sanity-check th
 
 ## Release ledger (newest first — full detail in git / Cadence.md)
 
+- **R4a — taste profile.** PR **#26** (`82a1ad7`, off `main`). New `taste.py` + `librarian.
+  TasteProfile`/`summarize_taste`: gather rated tracks → deterministic signed floor (🔥×2/👍×1/👎−1,
+  normalized to [-1,1]) → LLM via shared `_validate_retry`, **fall back to floor** on
+  `TagValidationError`/`LLMError` (a profile ALWAYS exists). Stored in `settings`
+  (`taste_profile_md`/`taste_weights_json`/`ratings_since_profile`) — **no migration**. Worker idle
+  tier rebuilds at `[discovery].profile_refresh_every_n` (default 10), counter settles even on
+  build failure; feedback endpoint bumps the counter (no `updated_at` bump). `GET/POST /api/
+  settings/taste-profile[/rebuild]` + read-only Settings panel. Suite 162. Live-smoked vs the real
+  52-rating DB. ⚠️ needs `sudo systemctl restart cadence` to deploy.
 - **R3-followup — Last.fm tag candidate source.** PR **#22** (`d3a752e`). `lastfm.tag_top_tracks`
   + multi-source **round-robin** refill in `discover.py` (similar + tag generators drained under
   one budget; `_liked_tags` aggregates 🔥×2-weighted tags, drops `tag_blocklist`). Provenance

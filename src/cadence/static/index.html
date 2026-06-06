@@ -106,6 +106,16 @@
 
     <!-- Settings -->
     <section id="tab-settings" class="tab">
+      <h3>Taste profile <span id="taste-meta" class="muted"></span></h3>
+      <p class="muted">Learned from your 🔥/👍/👎 ratings; refreshed automatically as you rate. It
+        ranks the audition queue — read-only here.</p>
+      <div id="taste-prose" class="taste-prose muted">No profile yet.</div>
+      <div id="taste-weights" class="taste-weights"></div>
+      <div>
+        <button id="taste-rebuild">Rebuild now</button>
+        <span id="taste-status" class="muted"></span>
+      </div>
+
       <h3>Librarian system prompt <span id="prompt-default" class="muted"></span></h3>
       <p class="muted">Affects tracks cleaned <em>after</em> you save — already-tagged tracks are not re-run.</p>
       <textarea id="prompt-text" rows="12"></textarea>

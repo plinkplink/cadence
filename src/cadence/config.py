@@ -118,6 +118,7 @@ class Discovery:
     tag_seeding: bool           # enable the tag source (top tracks of liked sub-genre tags)
     num_tag_seeds: int          # how many top liked tags to expand per refill
     tag_blocklist: tuple[str, ...]  # tags to never browse (the mainstream guard, tag analogue)
+    profile_refresh_every_n: int    # rebuild the R4a taste profile after this many new ratings
 
 
 @dataclass(frozen=True)
@@ -269,6 +270,7 @@ def from_dict(data: dict) -> Config:
             tag_blocklist=tuple(
                 str(t).strip().lower() for t in disc.get("tag_blocklist", []) if str(t).strip()
             ),
+            profile_refresh_every_n=int(disc.get("profile_refresh_every_n", 10)),
         ),
         bpm=BPM(default_band=(int(band[0]), int(band[1])), presets=presets),
         device=Device(

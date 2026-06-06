@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import art, dedup, discover, librarian, pipeline, playlist, sync
+from . import art, dedup, discover, librarian, pipeline, playlist, sync, taste
 from .config import Config, load_config
 from .db import Database, get_setting, set_setting
 from .enqueue import enqueue
@@ -345,6 +345,10 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
              json.dumps(req.reason_tags) if req.reason_tags else None,
              notes, track_id),
         )
+        # R4a: a real rating (not a clear) is new taste signal — bump the since-profile counter so
+        # the worker rebuilds the profile once enough have accrued. Library metadata, no rebake.
+        if req.feedback is not None:
+            taste.bump_rating_counter(conn)
         conn.commit()
         return {"id": track_id, "feedback": req.feedback,
                 "reason_tags": req.reason_tags, "notes": notes,
@@ -612,6 +616,25 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
             raise HTTPException(status_code=400, detail="prompt cannot be empty")
         set_setting(db.conn(), LIBRARIAN_PROMPT_KEY, req.prompt)
         return {"prompt": req.prompt, "is_default": False}
+
+    @app.get("/api/settings/taste-profile")
+    def get_taste_profile():
+        """The R4a taste profile (read-only panel): prose + weights + the since-build counter.
+
+        Always returns a shape, even before the first build (`has_profile=false`, empty weights —
+        which score everything neutrally). The prose/weights are LLM-authored with a deterministic
+        floor; the dashboard shows them read-only (rebuilds are automatic or via /rebuild)."""
+        return taste.load_profile(db.conn())
+
+    @app.post("/api/settings/taste-profile/rebuild")
+    def rebuild_taste_profile():
+        """Force a profile rebuild now (parallels the discovery "Refill" button).
+
+        Runs the same LLM-with-deterministic-floor build the worker fires on its idle tier, so it
+        works whether or not Ollama is up. Sync `def` → the blocking LLM call runs in FastAPI's
+        threadpool, never on the event loop. Returns the freshly built profile."""
+        taste.build_profile(db, cfg)
+        return taste.load_profile(db.conn())
 
     @app.post("/api/sync-now")
     def sync_now():
