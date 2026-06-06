@@ -7,7 +7,7 @@ this file is the running log of "done / deferred / gotchas". Newest at top.
 
 Fourth phase of the discovery-engine build (order R1→R5→R2→**R3**→R4; full design
 `~/.claude/plans/i-need-help-finding-elegant-newt.md`, Phase R3). Branch `recommender-r3-audition`
-off `main` (tip `f034c02`) → PR **#__**. Suite **133 pass / 5 smoke deselected** (R3 added 18 unit +
+off `main` (tip `f034c02`) → PR **#21**. Suite **133 pass / 5 smoke deselected** (R3 added 18 unit +
 2 smoke). The payoff phase: 👍/🔥 ratings now generate *new* tracks to audition, previewed from the
 drop. **Per the user's slice decision, this PR ships the full loop with Last.fm as the ONLY candidate
 source** — the fragile Bandcamp/RYM + 1001tracklists scrapers are deferred to an R3 follow-up PR.
