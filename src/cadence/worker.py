@@ -34,9 +34,9 @@ import time
 from datetime import datetime, timezone
 from typing import Callable
 
-from . import art, dedup, discover, lastfm, librarian, pipeline
+from . import art, dedup, discover, lastfm, librarian, pipeline, taste
 from .config import Config
-from .db import Database, get_setting
+from .db import Database, get_setting, set_setting
 from .librarian import Characterization, TagSet
 
 # settings key holding the dashboard-editable librarian system prompt (see db.settings table).
@@ -143,9 +143,30 @@ class Worker:
         if row is not None:
             return self._enrich(dict(row))
 
-        # Fully idle: top up the audition queue if it's run low (R3). Enqueues new `audition`
-        # rows the next loop iterations will drain, so a successful refill keeps the worker moving.
+        # Fully idle: rebuild the taste profile first if enough new ratings have accrued (R4a),
+        # so a refill ranks against the freshest profile, then top up the audition queue if it's
+        # run low (R3). Each enqueues/writes work the next loop iterations pick up.
+        if self._maybe_refresh_taste_profile():
+            return True
         return self._maybe_refill_auditions()
+
+    def _maybe_refresh_taste_profile(self) -> bool:
+        """Rebuild the R4a taste profile when `ratings_since_profile` hits the configured threshold.
+
+        Idle-tier only (called after downloads + enrichment are drained). The deterministic floor
+        in `taste.build_profile` means this still settles the counter even with Ollama down, so it
+        never re-fires on the same backlog. Best-effort: a failure must never kill the worker.
+        Returns True iff a rebuild ran (so the loop comes back around)."""
+        n = self.cfg.discovery.profile_refresh_every_n
+        if n <= 0 or taste.ratings_since_profile(self.db.conn()) < n:
+            return False
+        try:
+            taste.build_profile(self.db, self.cfg)
+        except Exception:  # taste build is best-effort — a failure must never kill the worker
+            log.exception("taste profile refresh failed")
+            # Settle the counter anyway so a persistent failure doesn't refire every idle pass.
+            set_setting(self.db.conn(), taste.COUNTER_KEY, "0")
+        return True
 
     def _maybe_refill_auditions(self) -> bool:
         """Auto-refill the audition queue when it's run below the low-water mark (R3).

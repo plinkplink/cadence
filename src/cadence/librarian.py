@@ -54,6 +54,22 @@ class Characterization(BaseModel):
     reason_tags: list[str] = []
 
 
+class TasteProfile(BaseModel):
+    """R4a taste profile: the LLM's read of what the listener likes, in two parts.
+
+    `profile_md` is human-readable prose (shown read-only in the dashboard). `tag_weights` and
+    `artist_weights` are the structured signal R4b's `candidate_score` sums over: a signed weight
+    in roughly [-1, 1] per normalized (lowercased) tag/subgenre/genre/mood token and per artist
+    name — positive = surface more, negative = avoid. Keys are free-form (the model invents them
+    from the rated tracks); `taste.build_profile` clamps the values and lowercases the keys so the
+    scorer can look them up against a candidate's own tags/artist. All optional: an empty profile
+    (no ratings yet) is valid and scores everything neutrally."""
+
+    profile_md: str = ""
+    tag_weights: dict[str, float] = {}
+    artist_weights: dict[str, float] = {}
+
+
 # A chat function maps (messages, cfg) -> the assistant's raw text content.
 ChatFn = Callable[[list[dict], Config], str]
 
@@ -76,6 +92,29 @@ _CHARACTERIZE_SYSTEM = (
     'e.g. "great_highs", "too_repetitive", "buildup_too_long"; [] if no notes are given). '
     "Use null/[] when genuinely unknown — never guess. Do not invent reason_tags from the title."
 )
+
+
+_TASTE_SYSTEM = (
+    "You are a music-taste analyst. Given a digest of the tracks a listener has rated — loved (🔥), "
+    "liked (👍), or disliked (👎), with their genres, sub-genres, moods, crowd tags, and the "
+    "listener's own notes — write their taste profile. Respond with ONLY a JSON object with keys: "
+    '"profile_md" (a short markdown prose summary, 2-4 sentences, of what they gravitate toward and '
+    "what to avoid — write it for the listener to read), "
+    '"tag_weights" (object mapping a lowercase genre/sub-genre/mood/crowd-tag token to a signed '
+    "weight from -1.0 to 1.0: positive for tags on loved/liked tracks, negative for tags on "
+    'disliked ones), and "artist_weights" (same, but mapping lowercase artist names to weights). '
+    "Weight by strength: a loved track counts about double a liked one; a disliked track is "
+    "negative. Only include tokens you actually saw in the digest — never invent genres or artists. "
+    "Return {} for a weights object if there is nothing to put in it."
+)
+
+
+def _taste_prompt(digest: str) -> str:
+    return (
+        "Here is the listener's rating history. Each line is one rated track.\n\n"
+        f"{digest}\n\n"
+        "Return the JSON object describing their taste."
+    )
 
 
 def _user_prompt(raw_title: str, channel: str | None = None) -> str:
@@ -196,6 +235,30 @@ def characterize(
     ]
     result = _validate_retry(messages, Characterization, cfg, chat, retries, "characterization")
     assert isinstance(result, Characterization)
+    return result
+
+
+def summarize_taste(
+    digest: str,
+    cfg: Config,
+    *,
+    chat: ChatFn | None = None,
+    retries: int = 2,
+) -> TasteProfile:
+    """Turn a digest of rated tracks into a `TasteProfile` (prose + signed weights), via the LLM.
+
+    Same Ollama structured-output + validate-retry contract as `clean_tags`/`characterize` (R4a).
+    A deterministic schema failure raises `TagValidationError` and a transport failure raises
+    `LLMError`; `taste.build_profile` catches both and falls back to a deterministic aggregation,
+    so a profile always exists even with Ollama down (the deterministic floor).
+    """
+    chat = chat or _ollama_chat
+    messages = [
+        {"role": "system", "content": _TASTE_SYSTEM},
+        {"role": "user", "content": _taste_prompt(digest)},
+    ]
+    result = _validate_retry(messages, TasteProfile, cfg, chat, retries, "taste profile")
+    assert isinstance(result, TasteProfile)
     return result
 
 

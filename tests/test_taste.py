@@ -1,0 +1,193 @@
+"""R4a taste-profile unit tests (taste.py + the worker/feedback wiring).
+
+Deterministic and offline: the LLM seam (`librarian.summarize_taste`) is injected as a fake, so
+these assert the build orchestration, the deterministic floor, the LLM-fallback discipline, and
+the rating counter — never a live Ollama. The frozen design keeps scoring (R4b) testable by
+storing a concrete `taste_weights_json` blob here that R4b can later assert ranking against.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from cadence import taste
+from cadence.app import create_app
+from cadence.db import get_setting
+from cadence.librarian import LLMError, TagValidationError, TasteProfile
+from cadence.worker import Worker
+
+
+def _rate(db, *, youtube_id, feedback, artist=None, genre=None, subgenre=None,
+          mood=None, lastfm_tags=None, notes=None, reason_tags=None):
+    now = "2026-01-01T00:00:00+00:00"
+    db.conn().execute(
+        "INSERT INTO tracks (youtube_id, source_url, raw_title, artist, feedback, genre, "
+        "subgenre, mood, lastfm_tags, notes, reason_tags, status, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)",
+        (youtube_id, f"https://y/{youtube_id}", "raw", artist, feedback, genre, subgenre, mood,
+         json.dumps(lastfm_tags) if lastfm_tags else None, notes,
+         json.dumps(reason_tags) if reason_tags else None, now, now),
+    )
+    db.conn().commit()
+
+
+def _raises(exc):
+    def summarize(digest, cfg):
+        raise exc
+    return summarize
+
+
+# ---- deterministic floor ----------------------------------------------------
+
+
+def test_floor_signs_and_normalizes_weights(db, cfg):
+    # Two liked DnB tracks and one disliked pop track. The LLM is "down" (raises), so the
+    # deterministic floor must produce the stored profile.
+    _rate(db, youtube_id="a", feedback=2, artist="Noisia", subgenre="neurofunk",
+          lastfm_tags=["drum and bass"])
+    _rate(db, youtube_id="b", feedback=1, artist="Noisia", subgenre="neurofunk")
+    _rate(db, youtube_id="c", feedback=-1, artist="Popstar", subgenre="pop",
+          lastfm_tags=["pop"])
+
+    profile = taste.build_profile(db, cfg, summarize=_raises(LLMError("ollama down")))
+
+    # neurofunk: 🔥(2)+👍(1)=3 is the peak → normalizes to 1.0; pop: 👎 → negative.
+    assert profile.tag_weights["neurofunk"] == 1.0
+    assert profile.tag_weights["pop"] < 0
+    assert profile.artist_weights["noisia"] == pytest.approx(1.0)
+    assert profile.artist_weights["popstar"] < 0
+    assert "auto-generated" in profile.profile_md  # the templated floor prose
+    # Stored to settings (the R4b scorer reads this blob).
+    blob = json.loads(get_setting(db.conn(), taste.WEIGHTS_KEY))
+    assert blob["tag_weights"]["neurofunk"] == 1.0
+
+
+def test_llm_output_is_stored_and_sanitized(db, cfg):
+    _rate(db, youtube_id="a", feedback=1, artist="X", subgenre="techno")
+    fake = TasteProfile(
+        profile_md="  You love driving techno.  ",
+        tag_weights={"Techno": 5.0, "Ambient": -3.0, "": 0.4},  # out-of-range + empty key
+        artist_weights={"Surgeon": 0.8},
+    )
+    profile = taste.build_profile(db, cfg, summarize=lambda digest, cfg: fake)
+
+    assert profile.profile_md == "You love driving techno."        # stripped
+    assert profile.tag_weights["techno"] == 1.0                    # clamped to 1.0, key lowercased
+    assert profile.tag_weights["ambient"] == -1.0                  # clamped to -1.0
+    assert "" not in profile.tag_weights                           # empty key dropped
+    assert profile.artist_weights["surgeon"] == 0.8
+
+
+def test_terminal_validation_failure_falls_back_to_floor(db, cfg):
+    _rate(db, youtube_id="a", feedback=2, artist="X", subgenre="dnb")
+    profile = taste.build_profile(db, cfg, summarize=_raises(TagValidationError("bad json")))
+    assert profile.tag_weights["dnb"] == 1.0          # floor, not the (failed) LLM
+    assert "auto-generated" in profile.profile_md
+
+
+def test_no_ratings_yields_empty_neutral_profile(db, cfg):
+    profile = taste.build_profile(db, cfg, summarize=_raises(AssertionError("LLM must not run")))
+    assert profile.tag_weights == {} and profile.artist_weights == {}
+    loaded = taste.load_profile(db.conn())
+    assert loaded["tag_weights"] == {} and loaded["artist_weights"] == {}
+
+
+def test_skips_llm_when_no_llm_configured(db, cfg):
+    # A keyless/LLM-less install (base_url empty) must not even attempt the call — floor only.
+    cfg = dataclasses.replace(cfg, llm=dataclasses.replace(cfg.llm, base_url=""))
+    _rate(db, youtube_id="a", feedback=1, artist="X", subgenre="house")
+    profile = taste.build_profile(db, cfg, summarize=_raises(AssertionError("LLM must not run")))
+    assert profile.tag_weights["house"] == 1.0
+
+
+def test_load_profile_defaults_on_fresh_db(db):
+    loaded = taste.load_profile(db.conn())
+    assert loaded["has_profile"] is False
+    assert loaded["tag_weights"] == {} and loaded["ratings_since_profile"] == 0
+
+
+# ---- counter ----------------------------------------------------------------
+
+
+def test_counter_bumps_and_build_resets(db, cfg):
+    conn = db.conn()
+    assert taste.ratings_since_profile(conn) == 0
+    taste.bump_rating_counter(conn)
+    taste.bump_rating_counter(conn)
+    assert taste.ratings_since_profile(conn) == 2
+    _rate(db, youtube_id="a", feedback=1, artist="X")
+    taste.build_profile(db, cfg, summarize=_raises(LLMError("down")))
+    assert taste.ratings_since_profile(conn) == 0   # a build consumes the accrued ratings
+
+
+# ---- worker idle-tier refresh -----------------------------------------------
+
+
+def _floor_cfg(cfg, **disc):
+    """cfg with the LLM off (floor only — keeps the worker test offline) + discovery overrides."""
+    cfg = dataclasses.replace(cfg, llm=dataclasses.replace(cfg.llm, base_url=""))
+    return dataclasses.replace(cfg, discovery=dataclasses.replace(cfg.discovery, **disc))
+
+
+def test_worker_refreshes_profile_at_threshold(db, cfg):
+    cfg = _floor_cfg(cfg, profile_refresh_every_n=3)
+    _rate(db, youtube_id="a", feedback=1, artist="X", subgenre="dnb")
+    worker = Worker(db, cfg)
+    conn = db.conn()
+
+    # Below threshold: no rebuild, counter untouched.
+    for _ in range(2):
+        taste.bump_rating_counter(conn)
+    assert worker._maybe_refresh_taste_profile() is False
+    assert taste.ratings_since_profile(conn) == 2
+
+    # At threshold: rebuild fires, profile written, counter reset.
+    taste.bump_rating_counter(conn)
+    assert worker._maybe_refresh_taste_profile() is True
+    assert taste.ratings_since_profile(conn) == 0
+    assert json.loads(get_setting(conn, taste.WEIGHTS_KEY))["tag_weights"]["dnb"] == 1.0
+
+
+def test_worker_refresh_disabled_when_n_zero(db, cfg):
+    cfg = _floor_cfg(cfg, profile_refresh_every_n=0)
+    worker = Worker(db, cfg)
+    taste.bump_rating_counter(db.conn())
+    assert worker._maybe_refresh_taste_profile() is False
+
+
+# ---- feedback endpoint wiring -----------------------------------------------
+
+
+class _NoopWorker:
+    def start(self): ...
+    def stop(self, timeout=10.0): ...
+    def notify(self): ...
+
+
+def test_feedback_endpoint_bumps_counter_but_clear_does_not(db, cfg):
+    _rate(db, youtube_id="a", feedback=None, artist="X")
+    tid = db.conn().execute("SELECT id FROM tracks WHERE youtube_id='a'").fetchone()["id"]
+    app = create_app(cfg, worker=_NoopWorker())
+    with TestClient(app) as c:
+        c.post(f"/api/tracks/{tid}/feedback", json={"feedback": 1})
+        assert taste.ratings_since_profile(db.conn()) == 1
+        c.post(f"/api/tracks/{tid}/feedback", json={"feedback": 2})
+        assert taste.ratings_since_profile(db.conn()) == 2
+        # Clearing the rating (feedback=null) is not new taste signal — must not bump.
+        c.post(f"/api/tracks/{tid}/feedback", json={"feedback": None})
+        assert taste.ratings_since_profile(db.conn()) == 2
+
+
+def test_rebuild_endpoint_builds_and_returns_profile(db, cfg):
+    cfg = dataclasses.replace(cfg, llm=dataclasses.replace(cfg.llm, base_url=""))  # floor only
+    _rate(db, youtube_id="a", feedback=2, artist="X", subgenre="techno")
+    app = create_app(cfg, worker=_NoopWorker())
+    with TestClient(app) as c:
+        resp = c.post("/api/settings/taste-profile/rebuild")
+        assert resp.status_code == 200
+        assert resp.json()["tag_weights"]["techno"] == 1.0
+        assert resp.json()["has_profile"] is True
