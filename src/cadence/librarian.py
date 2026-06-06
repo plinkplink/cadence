@@ -43,6 +43,17 @@ class TagSet(BaseModel):
     year: int | None = None
 
 
+class Characterization(BaseModel):
+    """R2 descriptive attributes inferred by the LLM (genre/subgenre/mood) plus chips distilled
+    from the user's free-text `notes`. All fields optional — the model returns null/[] when it
+    genuinely can't tell, never a guess (mirrors TagSet's null discipline)."""
+
+    genre: str | None = None
+    subgenre: str | None = None
+    mood: str | None = None
+    reason_tags: list[str] = []
+
+
 # A chat function maps (messages, cfg) -> the assistant's raw text content.
 ChatFn = Callable[[list[dict], Config], str]
 
@@ -55,6 +66,18 @@ _SYSTEM = (
 )
 
 
+_CHARACTERIZE_SYSTEM = (
+    "You are a music taxonomist. Given a track's metadata (and optionally the listener's own "
+    "notes), describe it. Respond with ONLY a JSON object with keys: "
+    '"genre" (broad family, e.g. "electronic", or null), '
+    '"subgenre" (specific style, e.g. "drum and bass", "industrial techno", or null), '
+    '"mood" (one or two words, e.g. "dark, driving", or null), and '
+    '"reason_tags" (array of short snake_case chips DISTILLED FROM THE LISTENER NOTES ONLY — '
+    'e.g. "great_highs", "too_repetitive", "buildup_too_long"; [] if no notes are given). '
+    "Use null/[] when genuinely unknown — never guess. Do not invent reason_tags from the title."
+)
+
+
 def _user_prompt(raw_title: str, channel: str | None = None) -> str:
     lines = [f"Raw YouTube title:\n{raw_title}"]
     if channel:
@@ -64,6 +87,62 @@ def _user_prompt(raw_title: str, channel: str | None = None) -> str:
         )
     lines.append("Return the JSON object.")
     return "\n\n".join(lines)
+
+
+def _characterize_prompt(
+    raw_title: str,
+    artist: str | None,
+    title: str | None,
+    channel: str | None,
+    notes: str | None,
+) -> str:
+    lines = []
+    if artist or title:
+        lines.append(f"Artist: {artist or '?'}\nTitle: {title or '?'}")
+    lines.append(f"Raw YouTube title: {raw_title}")
+    if channel:
+        lines.append(f"Uploading channel (hint): {channel}")
+    if notes:
+        lines.append(
+            "Listener notes (distill these into reason_tags — they are the ONLY source for "
+            f"reason_tags):\n{notes}"
+        )
+    lines.append("Return the JSON object.")
+    return "\n\n".join(lines)
+
+
+def _validate_retry(
+    messages: list[dict],
+    model_cls: type[BaseModel],
+    cfg: Config,
+    chat: ChatFn,
+    retries: int,
+    what: str,
+) -> BaseModel:
+    """Drive an LLM call to a schema-valid `model_cls`, feeding bad replies back and retrying.
+
+    Shared by `clean_tags` and `characterize`: never regex the prose — validate against the
+    Pydantic model and re-ask on failure. Raises `TagValidationError` once every attempt is spent
+    (a *deterministic* failure the worker treats as terminal). `messages` is mutated in place.
+    """
+    last_err: Exception | None = None
+    for _ in range(retries + 1):
+        content = chat(messages, cfg)
+        try:
+            return model_cls.model_validate_json(content)
+        except (ValidationError, ValueError) as e:
+            last_err = e
+            # Feed the bad reply back and ask again — structured retry, not prose-scraping.
+            messages.append({"role": "assistant", "content": content})
+            messages.append({
+                "role": "user",
+                "content": "That was not a valid JSON object matching the schema. "
+                           "Reply with ONLY the JSON object, nothing else.",
+            })
+
+    raise TagValidationError(
+        f"{what} failed schema validation after {retries + 1} attempts: {last_err}"
+    )
 
 
 def clean_tags(
@@ -86,25 +165,38 @@ def clean_tags(
         {"role": "system", "content": system_prompt or _SYSTEM},
         {"role": "user", "content": _user_prompt(raw_title, channel)},
     ]
+    result = _validate_retry(messages, TagSet, cfg, chat, retries, "tag cleanup")
+    assert isinstance(result, TagSet)  # narrow for type-checkers; _validate_retry returns model_cls
+    return result
 
-    last_err: Exception | None = None
-    for _ in range(retries + 1):
-        content = chat(messages, cfg)
-        try:
-            return TagSet.model_validate_json(content)
-        except (ValidationError, ValueError) as e:
-            last_err = e
-            # Feed the bad reply back and ask again — structured retry, not prose-scraping.
-            messages.append({"role": "assistant", "content": content})
-            messages.append({
-                "role": "user",
-                "content": "That was not a valid JSON object matching the schema. "
-                           "Reply with ONLY the JSON object, nothing else.",
-            })
 
-    raise TagValidationError(
-        f"tag cleanup failed schema validation after {retries + 1} attempts: {last_err}"
-    )
+def characterize(
+    raw_title: str,
+    cfg: Config,
+    *,
+    artist: str | None = None,
+    title: str | None = None,
+    channel: str | None = None,
+    notes: str | None = None,
+    chat: ChatFn | None = None,
+    retries: int = 2,
+    system_prompt: str | None = None,
+) -> Characterization:
+    """Infer genre/subgenre/mood and distill the listener's `notes` into `reason_tags`.
+
+    Same Ollama structured-output + validate-retry contract as `clean_tags` (R2). `reason_tags`
+    is populated only when `notes` is given (the chips are distilled from that prose, never the
+    title). A deterministic schema failure raises `TagValidationError`, which the worker treats
+    as terminal (marks the track characterized with nulls rather than re-asking forever).
+    """
+    chat = chat or _ollama_chat
+    messages = [
+        {"role": "system", "content": system_prompt or _CHARACTERIZE_SYSTEM},
+        {"role": "user", "content": _characterize_prompt(raw_title, artist, title, channel, notes)},
+    ]
+    result = _validate_retry(messages, Characterization, cfg, chat, retries, "characterization")
+    assert isinstance(result, Characterization)
+    return result
 
 
 def _ollama_chat(messages: list[dict], cfg: Config) -> str:

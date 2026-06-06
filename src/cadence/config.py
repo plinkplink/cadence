@@ -7,11 +7,42 @@ sections (paths/download/server/worker) are required.
 
 from __future__ import annotations
 
+import os
 import tomllib
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
-DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.toml"
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "config.toml"
+DEFAULT_ENV_PATH = _PROJECT_ROOT / ".env"
+
+
+@lru_cache(maxsize=None)
+def _dotenv(path: Path) -> dict[str, str]:
+    """Parse a `.env` (`KEY=VALUE` lines) into a dict — secrets we keep out of config.toml.
+
+    Hand-rolled (no python-dotenv dep, same minimal-deps ethos as the rest of the spine):
+    blank lines and `#` comments are skipped, the first `=` splits key from value, and
+    surrounding quotes/whitespace are stripped. A missing file is simply an empty dict.
+    """
+    out: dict[str, str] = {}
+    try:
+        text = path.read_text()
+    except OSError:
+        return out
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        out[key.strip()] = value.strip().strip('"').strip("'")
+    return out
+
+
+def _secret(name: str, env_path: Path = DEFAULT_ENV_PATH) -> str:
+    """Resolve a secret: real environment first, then the `.env` file. '' when unset."""
+    return os.environ.get(name) or _dotenv(env_path).get(name, "")
 
 
 @dataclass(frozen=True)
@@ -44,6 +75,24 @@ class LLM:
     base_url: str
     model: str
     gateway_token: str
+
+
+@dataclass(frozen=True)
+class LastFM:
+    """Last.fm read API (R2 characterization → crowd `lastfm_tags`).
+
+    `api_key` is a secret resolved from `.env` (`LASTFM_API_KEY`), never config.toml. The pass is
+    effective only when `enabled` *and* a key is present — an empty key cleanly disables it (the
+    worker skips the processor rather than logging a failure every idle pass).
+    """
+    api_key: str
+    enabled: bool
+    base_url: str
+    num_tags: int       # top-N crowd tags to keep per track
+
+    @property
+    def active(self) -> bool:
+        return self.enabled and bool(self.api_key)
 
 
 @dataclass(frozen=True)
@@ -106,6 +155,7 @@ class Config:
     server: Server
     worker: Worker
     llm: LLM
+    lastfm: LastFM
     bpm: BPM
     device: Device
     loudness: Loudness
@@ -120,6 +170,7 @@ def from_dict(data: dict) -> Config:
     srv = data["server"]
     wrk = data["worker"]
     llm = data.get("llm", {})
+    lastfm = data.get("lastfm", {})
     bpm = data.get("bpm", {})
     dev = data.get("device", {})
     loud = data.get("loudness", {})
@@ -165,6 +216,14 @@ def from_dict(data: dict) -> Config:
             base_url=llm.get("base_url", ""),
             model=llm.get("model", ""),
             gateway_token=llm.get("gateway_token", ""),
+        ),
+        lastfm=LastFM(
+            # An explicit config.toml `api_key` wins even when empty (so a test/CI config can
+            # force the pass off and stay isolated from a real `.env`); otherwise the .env secret.
+            api_key=lastfm["api_key"] if "api_key" in lastfm else _secret("LASTFM_API_KEY"),
+            enabled=bool(lastfm.get("enabled", True)),
+            base_url=lastfm.get("base_url", "https://ws.audioscrobbler.com/2.0/"),
+            num_tags=int(lastfm.get("num_tags", 8)),
         ),
         bpm=BPM(default_band=(int(band[0]), int(band[1])), presets=presets),
         device=Device(

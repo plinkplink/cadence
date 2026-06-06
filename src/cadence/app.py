@@ -239,6 +239,9 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         q: str | None = None,
         feedback: int | None = None,
         source_kind: str | None = None,
+        genre: str | None = None,
+        subgenre: str | None = None,
+        mood: str | None = None,
         hide_downvoted: bool = False,
         order: str = "created_desc",
         limit: int = Query(500, ge=1, le=5000),
@@ -264,6 +267,11 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         if source_kind:
             where.append("source_kind = ?")
             params.append(source_kind)
+        # R2 descriptive attributes (worker-derived). Exact match, mirroring `feedback`.
+        for col, val in (("genre", genre), ("subgenre", subgenre), ("mood", mood)):
+            if val:
+                where.append(f"{col} = ?")
+                params.append(val)
         if hide_downvoted:
             # NULL-safe: keeps unrated (NULL) and any non-downvote; only feedback = -1 is hidden.
             where.append("feedback IS NOT -1")
@@ -298,13 +306,19 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         next sync — `sync.select_tracks` excludes `feedback = -1` from the device set outright,
         independent of staleness. Reason tags persist as a JSON array; an empty list / blank note
         is stored as NULL so "unrated" and "rated with no chips" stay distinguishable downstream.
+
+        When notes are present, `chars_done` is reset to 0 so the worker re-runs the R2
+        characterization pass and distills the prose into `reason_tags` (unioned with the chips set
+        here). Still no `updated_at` bump — characterization is library metadata, not baked audio.
         """
         if req.feedback is not None and req.feedback not in (-1, 1, 2):
             raise HTTPException(status_code=400, detail="feedback must be -1, 1, 2, or null")
         notes = (req.notes or "").strip() or None   # blank / whitespace-only → NULL
+        # Re-distill only when there are notes to distill (re-running an empty distill is wasteful).
+        chars_reset = ", chars_done = 0" if notes else ""
         conn = db.conn()
         cur = conn.execute(
-            "UPDATE tracks SET feedback = ?, reason_tags = ?, notes = ? WHERE id = ?",
+            f"UPDATE tracks SET feedback = ?, reason_tags = ?, notes = ?{chars_reset} WHERE id = ?",
             (req.feedback,
              json.dumps(req.reason_tags) if req.reason_tags else None,
              notes, track_id),

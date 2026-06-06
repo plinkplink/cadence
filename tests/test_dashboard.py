@@ -164,6 +164,37 @@ def test_tracks_filter_by_feedback_and_hide_downvoted(client):
     assert {t["youtube_id"] for t in shown["tracks"]} == {"unratedaaaa", "upvotedbbbb"}
 
 
+# ---- R2 characterization: attribute filters + notes re-distill ---------------
+
+
+def test_tracks_filter_by_genre(client):
+    _insert(client.db, youtube_id="dnbaaaaaaaa", genre="electronic", subgenre="drum and bass")
+    _insert(client.db, youtube_id="popbbbbbbbb", genre="pop", subgenre="synthpop")
+
+    dnb = client.get("/api/tracks", params={"genre": "electronic"}).json()
+    assert {t["youtube_id"] for t in dnb["tracks"]} == {"dnbaaaaaaaa"}
+
+    sp = client.get("/api/tracks", params={"subgenre": "synthpop"}).json()
+    assert {t["youtube_id"] for t in sp["tracks"]} == {"popbbbbbbbb"}
+
+
+def test_feedback_with_notes_resets_chars_done_for_redistill(client):
+    """Notes present → chars_done flips to 0 so the worker re-characterizes and distills them."""
+    tid = _insert(client.db, youtube_id="redistillaa", chars_done=1)
+    client.post(f"/api/tracks/{tid}/feedback",
+                json={"feedback": 1, "reason_tags": ["too_poppy"], "notes": "great breakdown"})
+    row = client.db.conn().execute("SELECT chars_done FROM tracks WHERE id = ?", (tid,)).fetchone()
+    assert row["chars_done"] == 0
+
+
+def test_feedback_without_notes_leaves_chars_done(client):
+    """No notes → nothing to distill → don't waste a re-characterization pass."""
+    tid = _insert(client.db, youtube_id="nochangeeaa", chars_done=1)
+    client.post(f"/api/tracks/{tid}/feedback", json={"feedback": 1, "reason_tags": ["wrong_energy"]})
+    row = client.db.conn().execute("SELECT chars_done FROM tracks WHERE id = ?", (tid,)).fetchone()
+    assert row["chars_done"] == 1
+
+
 def test_tracks_report_library_bytes(client, tmp_path):
     real = tmp_path / "lib" / "real.opus"
     real.parent.mkdir(parents=True, exist_ok=True)
