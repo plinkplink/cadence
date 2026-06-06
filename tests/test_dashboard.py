@@ -296,6 +296,34 @@ def test_build_band_playlist_selection(db):
     assert len(tracks) == 2                  # two 10-min tracks cross 15 min
 
 
+def test_build_band_playlist_harmonic_matching(db):
+    # Harmonic mode (Part A1): a track fits a band if bpm, bpm×2, bpm÷2, or bpm×1.5 lands in it.
+    _insert(db, youtube_id="native17000", bpm=174)   # ×1   → in 170–190 either way
+    _insert(db, youtube_id="halfoctave0", bpm=87)    # ×2   = 174, octave-error recovery
+    _insert(db, youtube_id="techno12000", bpm=120)   # ×1.5 = 180, 3:2 techno feel
+    _insert(db, youtube_id="unrelated00", bpm=140)   # no multiple (140/280/70/210) lands in band
+
+    exact, _ = playlist.build_band_playlist(db, 170, 190, 999 * 60)
+    assert {t["youtube_id"] for t in exact} == {"native17000"}
+
+    harm, _ = playlist.build_band_playlist(db, 170, 190, 999 * 60, harmonic=True)
+    assert {t["youtube_id"] for t in harm} == {"native17000", "halfoctave0", "techno12000"}
+
+
+def test_playlist_preview_endpoint_harmonic_flag(client):
+    _insert(client.db, youtube_id="halfoctave0", bpm=87, duration_sec=300.0)   # ×2 = 174
+    base = {"bpm_min": 170, "bpm_max": 190, "target_minutes": 40}
+    exact = client.get("/api/playlist/preview", params=base).json()
+    assert exact["count"] == 0 and exact["harmonic"] is False
+    harm = client.get("/api/playlist/preview", params={**base, "harmonic": True}).json()
+    assert harm["count"] == 1 and harm["harmonic"] is True
+
+
+def test_playlist_bands_presets_endpoint(client):
+    presets = client.get("/api/playlist/bands").json()["presets"]
+    assert presets and all({"name", "bpm_min", "bpm_max", "harmonic"} <= p.keys() for p in presets)
+
+
 def test_playlist_preview_endpoint_honors_trim(client):
     # Played length uses the trim window: a 600s track trimmed to [0,300] counts as 5 min.
     _insert(client.db, youtube_id="trimmedaaaa", bpm=170, duration_sec=600.0,

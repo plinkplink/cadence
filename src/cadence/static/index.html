@@ -68,9 +68,12 @@
     <!-- Playlist builder -->
     <section id="tab-playlist" class="tab">
       <div class="filters">
+        <label>Preset <select id="p-preset"><option value="">custom band…</option></select></label>
         <label>BPM <input id="p-bpm-min" type="number" value="165" min="0"></label>
         <label>– <input id="p-bpm-max" type="number" value="175" min="0"></label>
         <label>minutes <input id="p-target" type="number" value="40" min="1"></label>
+        <label title="Also match tracks whose BPM ×0.5/×1.5/×2 lands in the band (opens the halftime/techno zones; recovers octave-mis-tagged tracks).">
+          <input id="p-harmonic" type="checkbox"> harmonic</label>
         <button id="p-build">Build</button>
         <input id="p-name" type="text" placeholder="playlist name">
         <button id="p-save" disabled>Save to device</button>

@@ -57,7 +57,7 @@ $$('#tabs button').forEach((btn) => btn.addEventListener('click', () => {
   const tab = btn.dataset.tab;
   $$('.tab').forEach((s) => s.classList.toggle('active', s.id === `tab-${tab}`));
   if (tab === 'library') loadLibrary();
-  if (tab === 'playlist') loadSaved();
+  if (tab === 'playlist') { if (!bandPresets.length) loadPresets(); loadSaved(); }
   if (tab === 'settings') loadPrompt();
 }));
 
@@ -349,11 +349,32 @@ $('#edit-art-file').addEventListener('change', async (e) => {
 // --- playlist builder --------------------------------------------------------
 
 let lastBuild = null;
+let bandPresets = [];
+
+async function loadPresets() {
+  try {
+    const { presets } = await api('/api/playlist/bands');
+    bandPresets = presets;
+    $('#p-preset').innerHTML =
+      '<option value="">custom band…</option>' +
+      presets.map((p, i) => `<option value="${i}">${esc(p.name)}</option>`).join('');
+  } catch (e) { /* builder still works with manual band entry */ }
+}
+
+$('#p-preset').addEventListener('change', (e) => {
+  const p = bandPresets[e.target.value];
+  if (!p) return;
+  $('#p-bpm-min').value = p.bpm_min;
+  $('#p-bpm-max').value = p.bpm_max;
+  $('#p-harmonic').checked = p.harmonic;
+});
+
 $('#p-build').addEventListener('click', async () => {
   const params = new URLSearchParams({
     bpm_min: $('#p-bpm-min').value,
     bpm_max: $('#p-bpm-max').value,
     target_minutes: $('#p-target').value,
+    harmonic: $('#p-harmonic').checked,
   });
   try {
     const data = await api(`/api/playlist/preview?${params}`);

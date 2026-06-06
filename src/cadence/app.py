@@ -413,15 +413,28 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
             "device_cap_bytes": int(cfg.device.size_cap_gb * 1_000_000_000),
         }
 
+    @app.get("/api/playlist/bands")
+    def playlist_bands():
+        # Part A1 stride→BPM presets for the builder dropdown (config [bpm].presets).
+        return {
+            "presets": [
+                {"name": p.name, "bpm_min": p.bpm_min, "bpm_max": p.bpm_max, "harmonic": p.harmonic}
+                for p in cfg.bpm.presets
+            ]
+        }
+
     @app.get("/api/playlist/preview")
     def playlist_preview(
         bpm_min: float | None = None,
         bpm_max: float | None = None,
         target_minutes: float = Query(40.0, gt=0),
+        harmonic: bool = False,
     ):
         lo = bpm_min if bpm_min is not None else float(cfg.bpm.default_band[0])
         hi = bpm_max if bpm_max is not None else float(cfg.bpm.default_band[1])
-        tracks, total_seconds = playlist.build_band_playlist(db, lo, hi, target_minutes * 60.0)
+        tracks, total_seconds = playlist.build_band_playlist(
+            db, lo, hi, target_minutes * 60.0, harmonic=harmonic
+        )
         return {
             "tracks": tracks,
             "count": len(tracks),
@@ -429,6 +442,7 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
             "total_minutes": round(total_seconds / 60.0, 1),
             "target_minutes": target_minutes,
             "band": [lo, hi],
+            "harmonic": harmonic,
         }
 
     @app.get("/api/playlists")
