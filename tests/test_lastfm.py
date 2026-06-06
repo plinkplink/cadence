@@ -61,3 +61,49 @@ def test_top_tags_empty_without_key(cfg):
 
 def test_top_tags_empty_for_blank_artist(cfg):
     assert lastfm.top_tags("", _active(cfg), http_get=lambda *a, **k: None) == []
+
+
+# --- R3 candidate-source calls -----------------------------------------------
+
+
+def test_similar_artists_parses_and_keeps_casing(cfg):
+    payload = {"similarartists": {"artist": [{"name": "Black Sun Empire"}, {"name": "Phace"}]}}
+    out = lastfm.similar_artists("Noisia", _active(cfg), http_get=_json_get(payload))
+    assert out == ["Black Sun Empire", "Phace"]   # casing preserved — these feed a search query
+
+
+def test_similar_artists_caps_at_num_similar(cfg):
+    payload = {"similarartists": {"artist": [{"name": f"a{i}"} for i in range(20)]}}
+    out = lastfm.similar_artists("X", _active(cfg, num_similar=3), http_get=_json_get(payload))
+    assert out == ["a0", "a1", "a2"]
+
+
+def test_similar_artists_empty_list_is_a_completed_query(cfg):
+    # A niche artist with no similars: an empty *list*, not None — a real, cacheable answer.
+    out = lastfm.similar_artists("X", _active(cfg), http_get=_json_get({"similarartists": {"artist": []}}))
+    assert out == []
+
+
+def test_similar_artists_none_on_transient_failure(cfg):
+    # None body (HTTP failure) and unparseable body both => None, so the cache won't store them.
+    assert lastfm.similar_artists("X", _active(cfg), http_get=lambda *a, **k: None) is None
+    assert lastfm.similar_artists("X", _active(cfg),
+                                  http_get=lambda *a, **k: b"<html>nope") is None
+
+
+def test_similar_artists_sends_method(cfg):
+    get = _json_get({"similarartists": {"artist": []}})
+    lastfm.similar_artists("Noisia", _active(cfg), http_get=get)
+    assert get.seen["params"]["method"] == "artist.getSimilar"
+    assert get.seen["params"]["artist"] == "Noisia"
+
+
+def test_top_tracks_parses_and_caps(cfg):
+    payload = {"toptracks": {"track": [{"name": f"t{i}"} for i in range(5)]}}
+    out = lastfm.top_tracks("X", _active(cfg, num_top_tracks=2), http_get=_json_get(payload))
+    assert out == ["t0", "t1"]
+
+
+def test_top_tracks_empty_on_failure(cfg):
+    assert lastfm.top_tracks("X", _active(cfg), http_get=lambda *a, **k: None) == []
+    assert lastfm.top_tracks("X", _active(cfg), http_get=lambda *a, **k: b"nope") == []

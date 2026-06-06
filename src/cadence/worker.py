@@ -13,12 +13,16 @@ never crashes on a track failure.
 Phase 2 adds a second drain tier: once the queue is empty, the worker enriches `ready`
 tracks (loudness measure, BPM, LLM tag cleanup, album art, dedup), keyed off the §6
 flags/values so it's idempotent and self-healing. Phase 3 adds auto-silence-trim detection
-to the same tier. `ready` stays the terminal status — enrichment fills nullable columns
+to the same tier; R2 adds LLM characterization + Last.fm tags; R3 adds drop detection
+(`preview_start_sec`). `ready` stays the terminal status — enrichment fills nullable columns
 without a new state. Downloads are prioritized over enrichment.
 
+When even enrichment is idle, the worker tops up the R3 audition queue from the discovery
+generator if it's run below the low-water mark (cooldown-guarded; off unless configured).
+
 Pipeline seams (`download`/`probe`/`measure_loudness`/`detect_bpm`/`detect_silence`/
-`clean_tags`/`write_tags`/`fetch_art`/`embed_art`) and `sleep` are injected so the gate test
-can substitute deterministic fakes.
+`detect_drop`/`clean_tags`/`write_tags`/`characterize`/`lastfm_tags`/`fetch_art`/`embed_art`)
+and `sleep` are injected so the gate test can substitute deterministic fakes.
 """
 
 from __future__ import annotations
@@ -30,7 +34,7 @@ import time
 from datetime import datetime, timezone
 from typing import Callable
 
-from . import art, dedup, lastfm, librarian, pipeline
+from . import art, dedup, discover, lastfm, librarian, pipeline
 from .config import Config
 from .db import Database, get_setting
 from .librarian import Characterization, TagSet
@@ -59,6 +63,7 @@ class Worker:
         measure_loudness: Callable[..., float] = pipeline.measure_loudness,
         detect_bpm: Callable[..., float] = pipeline.detect_bpm,
         detect_silence: Callable[..., tuple[float, float]] = pipeline.detect_silence_trim,
+        detect_drop: Callable[..., float] = pipeline.detect_drop,
         clean_tags: Callable[..., TagSet] = librarian.clean_tags,
         write_tags: Callable[..., None] = librarian.write_tags,
         characterize: Callable[..., Characterization] = librarian.characterize,
@@ -74,6 +79,7 @@ class Worker:
         self._measure_loudness = measure_loudness
         self._detect_bpm = detect_bpm
         self._detect_silence = detect_silence
+        self._detect_drop = detect_drop
         self._clean_tags = clean_tags
         self._write_tags = write_tags
         self._characterize = characterize
@@ -84,6 +90,7 @@ class Worker:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._last_refill_at: float | None = None  # monotonic clock of the last auto-refill
 
     # ---- lifecycle ----------------------------------------------------------
 
@@ -136,7 +143,34 @@ class Worker:
         if row is not None:
             return self._enrich(dict(row))
 
-        return False
+        # Fully idle: top up the audition queue if it's run low (R3). Enqueues new `audition`
+        # rows the next loop iterations will drain, so a successful refill keeps the worker moving.
+        return self._maybe_refill_auditions()
+
+    def _maybe_refill_auditions(self) -> bool:
+        """Auto-refill the audition queue when it's run below the low-water mark (R3).
+
+        Only fires when the worker is fully idle (called last in `process_one`), discovery +
+        Last.fm are configured, auto-refill is on, and a cooldown has elapsed. The cooldown is
+        stamped *before* the refill runs — so even a dry run (no new candidates found) holds off the
+        next attempt, the backstop against hammering Last.fm/yt-dlp when discovery is tapped out.
+        Returns True iff it enqueued something (so the loop comes back around to drain it).
+        """
+        d = self.cfg.discovery
+        if not (d.enabled and d.auto_refill and self.cfg.lastfm.active):
+            return False
+        now = time.monotonic()
+        if self._last_refill_at is not None and now - self._last_refill_at < d.cooldown_sec:
+            return False
+        if discover.count_unrated_auditions(self.db) >= d.low_water_mark:
+            return False
+        self._last_refill_at = now
+        try:
+            result = discover.refill_auditions(self.db, self.cfg)
+        except Exception:  # discovery is best-effort — a failure must never kill the worker
+            log.exception("audition auto-refill failed")
+            return False
+        return result.enqueued > 0
 
     # ---- per-track processing ----------------------------------------------
 
@@ -243,6 +277,21 @@ class Worker:
             except PipelineError as e:
                 self._set(track_id, error_msg=f"trim: {e}")
                 log.warning("track %s silence detection failed: %s", track_id, e)
+
+        # R3 preview start ("the drop"): where the audition preview should open, so the buildup
+        # the user wants to skip is skipped. `preview_start_sec IS NULL` is the done-flag (the §6
+        # column doubles as the flag, like trim). Real librosa RMS-step detection with a cheap
+        # positional fallback so the flag ALWAYS settles in one pass — never requeues, never loops.
+        if row["preview_start_sec"] is None and row["duration_sec"] is not None:
+            try:
+                start = self._detect_drop(path)
+            except PipelineError as e:
+                start = max(row["trim_start_sec"] or 0.0, 0.25 * row["duration_sec"])
+                log.info("track %s drop inconclusive (%s); heuristic start=%.2f",
+                         track_id, e, start)
+            self._set(track_id, preview_start_sec=start)
+            log.info("track %s preview start: %.2f sec", track_id, start)
+            progress = True
 
         # LLM tag cleanup: raw_title -> structured tags, embedded in the file.
         if not row["tags_cleaned"]:
@@ -413,7 +462,8 @@ class Worker:
         old tracks, since the predicate then starts matching their `lastfm_done = 0`)."""
         pending = [
             "loudness_done = 0", "bpm IS NULL", "tags_cleaned = 0", "art_done = 0",
-            "fingerprint IS NULL", "trim_start_sec IS NULL", "chars_done = 0",
+            "fingerprint IS NULL", "trim_start_sec IS NULL", "preview_start_sec IS NULL",
+            "chars_done = 0",
         ]
         if self.cfg.lastfm.active:
             pending.append("lastfm_done = 0")
@@ -421,7 +471,7 @@ class Worker:
         return conn.execute(
             "SELECT id, youtube_id, filepath, raw_title, channel, artist, title, duration_sec, "
             "loudness_done, bpm, tags_cleaned, art_done, fingerprint, trim_start_sec, "
-            "notes, reason_tags, chars_done, lastfm_done FROM tracks "
+            "preview_start_sec, notes, reason_tags, chars_done, lastfm_done FROM tracks "
             "WHERE status = 'ready' AND (" + " OR ".join(pending) + ") "
             "ORDER BY id LIMIT 1"
         ).fetchone()

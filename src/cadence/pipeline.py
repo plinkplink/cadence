@@ -9,6 +9,7 @@ capture stderr into `error_msg` — they never let a raw CalledProcessError esca
 from __future__ import annotations
 
 import json
+import logging
 import re
 import subprocess
 import tempfile
@@ -16,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Config
+
+log = logging.getLogger("cadence.pipeline")
 
 
 class PipelineError(Exception):
@@ -258,6 +261,68 @@ def detect_bpm(path: Path) -> float:
     return bpm
 
 
+# --- R3 audition loop: drop detection (where the preview should start) ----------
+#
+# A librosa RMS-envelope pass that finds the first sustained energy jump — "the drop" — so the
+# audition preview opens there instead of at 0:00 (the buildup the user wants to skip). Like
+# detect_bpm it decodes via ffmpeg first, then runs librosa, and raises PipelineError when the
+# signal has no clear drop (the worker then falls back to a cheap positional heuristic).
+
+_DROP_SUSTAIN_S = 3.0      # energy must hold this long after the jump to count as the drop
+_DROP_FRAC = 0.55          # "high energy" = this fraction of the track's peak RMS
+_DROP_FLOOR_FRAC = 0.5     # within the sustain window energy may dip to this × the threshold…
+_DROP_SUSTAIN_COVERAGE = 0.8  # …but must stay above that floor for this fraction of the window
+
+
+def detect_drop(path: Path) -> float:
+    """Seconds into the track where sustained high energy first begins — the preview start.
+
+    Finds the first RMS frame that clears `_DROP_FRAC` of the track's peak *and* stays energetic
+    (above `_DROP_FLOOR_FRAC` of the threshold for `_DROP_SUSTAIN_COVERAGE` of the next
+    `_DROP_SUSTAIN_S`). That sustain requirement is what lets it skip a brief blip in a quiet intro
+    and land on the real drop. A track that's loud from the first bar yields ~0.0 (preview from the
+    start, correct); one with a buildup yields the point the beat kicks in. Raises PipelineError if
+    the clip is too short or has no usable energy, so the worker applies its
+    `max(trim_start, 0.25*duration)` fallback."""
+    import librosa
+
+    path = Path(path)
+    tmp = Path(tempfile.mkstemp(suffix=".wav", prefix="cadence-drop-")[1])
+    try:
+        _run([
+            "ffmpeg", "-nostdin", "-hide_banner", "-y", "-loglevel", "error",
+            "-i", str(path), "-ac", "1", "-ar", "22050", str(tmp),
+        ], timeout=300)
+        try:
+            import numpy as np
+
+            y, sr = librosa.load(str(tmp), sr=None, mono=True)
+            hop = 512
+            rms = librosa.feature.rms(y=y, hop_length=hop)[0]
+        except Exception as e:  # librosa surfaces a zoo of numeric/IO errors
+            raise PipelineError(f"librosa RMS failed for {path}: {e}") from e
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    peak = float(rms.max()) if rms.size else 0.0
+    if peak <= 0.0:
+        raise PipelineError(f"no usable energy for drop detection in {path}")
+
+    threshold = _DROP_FRAC * peak
+    sustain_frames = max(1, int(_DROP_SUSTAIN_S * sr / hop))
+    if rms.size < sustain_frames:
+        raise PipelineError(f"clip too short for drop detection: {path}")
+
+    # Rolling fraction of frames that stay above the floor over the next sustain window.
+    floor_ok = (rms >= _DROP_FLOOR_FRAC * threshold).astype(float)
+    coverage = np.convolve(floor_ok, np.ones(sustain_frames), mode="valid") / sustain_frames
+    above = rms[: coverage.size] >= threshold
+    hits = np.nonzero(above & (coverage >= _DROP_SUSTAIN_COVERAGE))[0]
+    if hits.size == 0:
+        raise PipelineError(f"no sustained energy jump found in {path}")
+    return float(librosa.frames_to_time(int(hits[0]), sr=sr, hop_length=hop))
+
+
 # --- Phase 3 editing & ingestion: silence-trim detection + playlist expand -----
 #
 # Both are external-process seams like download/probe so the gate can run the real binaries
@@ -342,6 +407,32 @@ def expand_playlist(url: str, cfg: Config) -> list[str]:
     out = _run(cmd, timeout=300).stdout
     ids = [line.strip() for line in out.splitlines() if line.strip()]
     return [f"https://www.youtube.com/watch?v={vid}" for vid in ids]
+
+
+def resolve_youtube_id(query: str, cfg: Config, *, run=_run) -> str | None:
+    """Resolve a free-text `"artist title"` query to a YouTube video id via yt-dlp search (R3).
+
+    `ytsearchN:` returns the top N results as a flat playlist; `--print %(id)s` lists their ids
+    without downloading (metadata-only, like `expand_playlist`). Returns the first id, or None when
+    the search finds nothing or the subprocess fails — discovery resolves many candidates and one
+    dud must not sink the batch, so a failure is swallowed to None rather than raised. The injected
+    `run` seam keeps the default test suite offline.
+    """
+    query = (query or "").strip()
+    if not query:
+        return None
+    n = max(1, cfg.discovery.ytsearch_count)
+    cmd = [
+        "yt-dlp", f"ytsearch{n}:{query}", "--flat-playlist", "--no-warnings",
+        "--print", "%(id)s",
+    ]
+    try:
+        out = run(cmd, timeout=120).stdout
+    except PipelineError as e:
+        log.debug("ytsearch resolve failed for %r: %s", query, e)
+        return None
+    ids = [line.strip() for line in out.splitlines() if line.strip()]
+    return ids[0] if ids else None
 
 
 # --- Phase 4 device export: the one place measure-only work gets APPLIED --------

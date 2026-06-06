@@ -36,10 +36,22 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def enqueue(db: Database, url: str) -> dict:
+def enqueue(
+    db: Database,
+    url: str,
+    *,
+    source_kind: str = "manual",
+    discovered_via: str | None = None,
+) -> dict:
     """Insert a queued track for `url` (idempotent on youtube_id). Returns {id, status, youtube_id}.
 
     Does NOT touch any derived field — only the worker transitions status (§11).
+
+    `source_kind`/`discovered_via` tag provenance: the R3 audition loop enqueues candidates with
+    `source_kind='audition'` (so unrated ones stay off the device, §R1 sync rule) and a
+    `discovered_via` trail (e.g. `lastfm:similar:Noisia`). They're set on INSERT only — a repeat
+    enqueue of an existing track (`ON CONFLICT DO NOTHING`) keeps the row's original provenance, so
+    a manual track re-surfaced by discovery is never silently demoted to an audition.
     """
     youtube_id = extract_youtube_id(url)
     if youtube_id is None:
@@ -49,11 +61,13 @@ def enqueue(db: Database, url: str) -> dict:
     conn = db.conn()
     conn.execute(
         """
-        INSERT INTO tracks (youtube_id, source_url, raw_title, status, created_at, updated_at)
-        VALUES (?, ?, ?, 'queued', ?, ?)
+        INSERT INTO tracks
+            (youtube_id, source_url, raw_title, source_kind, discovered_via,
+             status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)
         ON CONFLICT(youtube_id) DO NOTHING
         """,
-        (youtube_id, url, "", now, now),
+        (youtube_id, url, "", source_kind, discovered_via, now, now),
     )
     conn.commit()
 

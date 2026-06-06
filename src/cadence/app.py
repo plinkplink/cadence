@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import art, pipeline, playlist, sync
+from . import art, discover, pipeline, playlist, sync
 from .config import Config, load_config
 from .db import Database, get_setting, set_setting
 from .enqueue import enqueue
@@ -48,6 +48,8 @@ _TRACK_COLUMNS = (
     "trim_start_sec", "trim_end_sec", "tags_cleaned", "created_at", "updated_at", "error_msg",
     # R1 feedback/attributes (the recommendation-engine signal the UI reads/writes).
     "feedback", "reason_tags", "notes", "genre", "subgenre", "mood", "lastfm_tags", "source_kind",
+    # R3 audition loop: provenance + where the audition preview should open ("the drop").
+    "discovered_via", "preview_start_sec",
 )
 # Columns stored as JSON arrays — parsed back to lists in the response so the UI never re-decodes.
 _JSON_ARRAY_COLUMNS = ("reason_tags", "lastfm_tags")
@@ -310,24 +312,59 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         When notes are present, `chars_done` is reset to 0 so the worker re-runs the R2
         characterization pass and distills the prose into `reason_tags` (unioned with the chips set
         here). Still no `updated_at` bump — characterization is library metadata, not baked audio.
+
+        **R3 promotion:** an up/banger rating (1/2) on an `audition` track flips it to
+        `source_kind='manual'` — the verdict that moves it from the audition queue into the
+        device-sync keep-set (`sync.select_tracks` excludes auditions). A downvote / no rating
+        leaves it an audition (retained as signal, off the device). Still no `updated_at` bump:
+        the device file doesn't exist yet, so the next reconcile sync exports it as a missing-file
+        anyway — promotion needs no rebake flag.
         """
         if req.feedback is not None and req.feedback not in (-1, 1, 2):
             raise HTTPException(status_code=400, detail="feedback must be -1, 1, 2, or null")
         notes = (req.notes or "").strip() or None   # blank / whitespace-only → NULL
+        conn = db.conn()
+        row = conn.execute(
+            "SELECT source_kind FROM tracks WHERE id = ?", (track_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"no track with id {track_id}")
+        promote = row["source_kind"] == "audition" and req.feedback in (1, 2)
         # Re-distill only when there are notes to distill (re-running an empty distill is wasteful).
         chars_reset = ", chars_done = 0" if notes else ""
-        conn = db.conn()
-        cur = conn.execute(
-            f"UPDATE tracks SET feedback = ?, reason_tags = ?, notes = ?{chars_reset} WHERE id = ?",
+        promo_sql = ", source_kind = 'manual'" if promote else ""
+        conn.execute(
+            f"UPDATE tracks SET feedback = ?, reason_tags = ?, notes = ?{chars_reset}{promo_sql} "
+            "WHERE id = ?",
             (req.feedback,
              json.dumps(req.reason_tags) if req.reason_tags else None,
              notes, track_id),
         )
         conn.commit()
-        if cur.rowcount == 0:
-            raise HTTPException(status_code=404, detail=f"no track with id {track_id}")
         return {"id": track_id, "feedback": req.feedback,
-                "reason_tags": req.reason_tags, "notes": notes}
+                "reason_tags": req.reason_tags, "notes": notes,
+                "source_kind": "manual" if promote else row["source_kind"],
+                "promoted": promote}
+
+    @app.post("/api/discover/refill")
+    def discover_refill():
+        """Pull a fresh batch of audition candidates from the discovery generator (R3).
+
+        Sync `def`, so the blocking Last.fm + yt-dlp resolves run in FastAPI's threadpool, never on
+        the event loop (like `/enqueue_playlist`). Bounded by `[discovery].refill_batch`. Returns
+        the run's counts. 503 when discovery isn't configured (disabled, or no Last.fm key) — there
+        is no candidate source to refill from. Notifies the worker so the new `audition` rows drain
+        immediately rather than on the next poll.
+        """
+        if not (cfg.discovery.enabled and cfg.lastfm.active):
+            raise HTTPException(
+                status_code=503,
+                detail="discovery is disabled or Last.fm is not configured "
+                       "(set [discovery].enabled and a Last.fm key)",
+            )
+        result = discover.refill_auditions(db, cfg)
+        worker.notify()
+        return result.as_dict()
 
     @app.delete("/api/tracks/{track_id}")
     def delete_track(track_id: int):

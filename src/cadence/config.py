@@ -88,11 +88,31 @@ class LastFM:
     api_key: str
     enabled: bool
     base_url: str
-    num_tags: int       # top-N crowd tags to keep per track
+    num_tags: int           # top-N crowd tags to keep per track
+    num_similar: int        # top-N similar artists per seed (R3 candidate expansion)
+    num_top_tracks: int     # top-N tracks per similar artist to audition (R3)
 
     @property
     def active(self) -> bool:
         return self.enabled and bool(self.api_key)
+
+
+@dataclass(frozen=True)
+class Discovery:
+    """R3 audition loop: turn liked tracks into new candidates to audition (Last.fm-only in v1).
+
+    Effective only when `enabled` *and* Last.fm is reachable (`cfg.lastfm.active`) — there is no
+    other candidate source yet, so a keyless install can't discover anything. `auto_refill` gates
+    the worker-idle low-water trigger; the manual "Refill" button works regardless of it.
+    """
+    enabled: bool
+    auto_refill: bool           # worker refills when idle and unrated auditions < low_water_mark
+    low_water_mark: int         # refill threshold (unrated audition count)
+    refill_batch: int           # max candidates enqueued per refill (bounds a run)
+    ytsearch_count: int         # yt-dlp ytsearchN fan when resolving a candidate to a video
+    cache_ttl_days: int         # freshness window for the similar-artist cache
+    cooldown_sec: float         # min seconds between worker auto-refills (dry-run backstop)
+    blocklist: tuple[str, ...]  # artist names to never audition (the mainstream guard seed)
 
 
 @dataclass(frozen=True)
@@ -156,6 +176,7 @@ class Config:
     worker: Worker
     llm: LLM
     lastfm: LastFM
+    discovery: Discovery
     bpm: BPM
     device: Device
     loudness: Loudness
@@ -171,6 +192,7 @@ def from_dict(data: dict) -> Config:
     wrk = data["worker"]
     llm = data.get("llm", {})
     lastfm = data.get("lastfm", {})
+    disc = data.get("discovery", {})
     bpm = data.get("bpm", {})
     dev = data.get("device", {})
     loud = data.get("loudness", {})
@@ -224,6 +246,18 @@ def from_dict(data: dict) -> Config:
             enabled=bool(lastfm.get("enabled", True)),
             base_url=lastfm.get("base_url", "https://ws.audioscrobbler.com/2.0/"),
             num_tags=int(lastfm.get("num_tags", 8)),
+            num_similar=int(lastfm.get("num_similar", 12)),
+            num_top_tracks=int(lastfm.get("num_top_tracks", 2)),
+        ),
+        discovery=Discovery(
+            enabled=bool(disc.get("enabled", False)),
+            auto_refill=bool(disc.get("auto_refill", True)),
+            low_water_mark=int(disc.get("low_water_mark", 12)),
+            refill_batch=int(disc.get("refill_batch", 15)),
+            ytsearch_count=int(disc.get("ytsearch_count", 3)),
+            cache_ttl_days=int(disc.get("cache_ttl_days", 7)),
+            cooldown_sec=float(disc.get("cooldown_sec", 1800)),
+            blocklist=tuple(str(a).strip() for a in disc.get("blocklist", []) if str(a).strip()),
         ),
         bpm=BPM(default_band=(int(band[0]), int(band[1])), presets=presets),
         device=Device(

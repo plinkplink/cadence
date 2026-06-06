@@ -97,6 +97,15 @@ CREATE TABLE IF NOT EXISTS saved_playlists (
     enabled     INTEGER NOT NULL DEFAULT 1,
     created_at  TEXT NOT NULL
 );
+
+-- R3 audition loop, additive. Caches a liked seed artist's Last.fm similar-artists list so a
+-- refill doesn't re-hit the API for every seed every run. Keyed on the normalized artist name;
+-- `similar` is a JSON array, `fetched_at` drives the `[discovery].cache_ttl_days` freshness check.
+CREATE TABLE IF NOT EXISTS lastfm_similar_cache (
+    artist     TEXT PRIMARY KEY,               -- normalized seed artist (lowercased)
+    similar    TEXT NOT NULL,                  -- JSON array of similar artist names
+    fetched_at TEXT NOT NULL
+);
 """
 
 

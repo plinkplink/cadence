@@ -397,6 +397,61 @@ def test_save_playlist_rejects_empty(client):
     }).status_code == 400
 
 
+# ---- R3 audition loop: refill endpoint + promotion --------------------------
+
+
+def test_discover_refill_503_when_disabled(client):
+    # Default test cfg has discovery off + no Last.fm key — nothing to refill from.
+    assert client.post("/api/discover/refill").status_code == 503
+
+
+def test_discover_refill_runs_when_enabled(cfg, monkeypatch):
+    import dataclasses
+    from cadence import discover
+    from cadence.discover import RefillResult
+
+    active = dataclasses.replace(
+        cfg,
+        lastfm=dataclasses.replace(cfg.lastfm, api_key="k", enabled=True),
+        discovery=dataclasses.replace(cfg.discovery, enabled=True),
+    )
+    monkeypatch.setattr(
+        discover, "refill_auditions",
+        lambda db, c, **kw: RefillResult(seeds=2, candidates=5, enqueued=3, skipped=2),
+    )
+    app = create_app(active, worker=_NoopWorker())
+    with TestClient(app) as c:
+        resp = c.post("/api/discover/refill")
+        assert resp.status_code == 200
+        assert resp.json() == {"seeds": 2, "candidates": 5, "enqueued": 3, "skipped": 2}
+
+
+def test_audition_upvote_promotes_to_manual(client):
+    tid = _insert(client.db, youtube_id="auditionaaa", source_kind="audition")
+    resp = client.post(f"/api/tracks/{tid}/feedback", json={"feedback": 2})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["promoted"] is True and body["source_kind"] == "manual"
+    row = client.db.conn().execute(
+        "SELECT source_kind FROM tracks WHERE id = ?", (tid,)).fetchone()
+    assert row["source_kind"] == "manual"   # now baked to the device on the next sync
+
+
+def test_audition_downvote_stays_an_audition(client):
+    tid = _insert(client.db, youtube_id="auditionbbb", source_kind="audition")
+    body = client.post(f"/api/tracks/{tid}/feedback", json={"feedback": -1}).json()
+    assert body["promoted"] is False
+    row = client.db.conn().execute(
+        "SELECT source_kind, feedback FROM tracks WHERE id = ?", (tid,)).fetchone()
+    assert row["source_kind"] == "audition" and row["feedback"] == -1   # retained as negative signal
+
+
+def test_manual_track_is_not_demoted_by_feedback(client):
+    tid = _insert(client.db, youtube_id="manualaaaaa", source_kind="manual")
+    body = client.post(f"/api/tracks/{tid}/feedback", json={"feedback": 2}).json()
+    assert body["promoted"] is False and body["source_kind"] == "manual"
+
+
 # ---- librarian system prompt -------------------------------------------------
 
 
