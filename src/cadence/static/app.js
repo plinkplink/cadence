@@ -436,6 +436,16 @@ function provenance(via) {
   return esc(via);
 }
 
+// R4b: the taste-ranking score + a one-line "why" the recommender surfaced this candidate.
+// candidate_score is null until the worker has enriched + scored the track (BPM/tags arrive first).
+function scoreLine(t) {
+  if (t.candidate_score == null) return '<div class="score muted">ranking…</div>';
+  const s = Number(t.candidate_score);
+  const cls = s > 0 ? 'score-pos' : s < 0 ? 'score-neg' : '';
+  const why = t.score_why ? ` · ${esc(t.score_why)}` : '';
+  return `<div class="score muted ${cls}" title="${esc(t.score_why || '')}">★ ${s.toFixed(2)}${why}</div>`;
+}
+
 function renderAuditions() {
   $('#aud-empty').classList.toggle('hidden', audTracks.length > 0);
   $('#aud-grid').innerHTML = audTracks.map((t) => {
@@ -449,6 +459,7 @@ function renderAuditions() {
         <div class="a muted" title="${esc(t.artist || '')}">${esc(t.artist || t.channel || '')}</div>
         <div class="facts muted">${fmt1(t.bpm)} bpm · ${fmtDur(t.duration_sec)}${start > 0 ? ` · drop @ ${fmtDur(start)}` : ''}</div>
         <div class="prov muted">${provenance(t.discovered_via)}</div>
+        ${scoreLine(t)}
         <audio class="aud-audio" controls preload="none" src="/api/tracks/${t.id}/audio${frag}"></audio>
         <div class="card-fb">${feedbackButtons(t)}</div>
       </div>

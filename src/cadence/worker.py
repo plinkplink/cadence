@@ -144,9 +144,13 @@ class Worker:
             return self._enrich(dict(row))
 
         # Fully idle: rebuild the taste profile first if enough new ratings have accrued (R4a),
-        # so a refill ranks against the freshest profile, then top up the audition queue if it's
-        # run low (R3). Each enqueues/writes work the next loop iterations pick up.
+        # then score any freshly-enriched auditions against it (R4b), then top up the audition queue
+        # if it's run low (R3). A rebuild nulls audition scores, so the next iteration's scoring pass
+        # re-ranks the whole queue against the new profile. Each step enqueues/writes work the next
+        # loop iterations pick up.
         if self._maybe_refresh_taste_profile():
+            return True
+        if self._maybe_score_auditions():
             return True
         return self._maybe_refill_auditions()
 
@@ -162,11 +166,29 @@ class Worker:
             return False
         try:
             taste.build_profile(self.db, self.cfg)
+            # The weights just changed — every cached audition score is stale. Null them so the
+            # R4b scoring pass re-ranks the queue against the fresh profile on the next iteration.
+            discover.clear_audition_scores(self.db)
         except Exception:  # taste build is best-effort — a failure must never kill the worker
             log.exception("taste profile refresh failed")
             # Settle the counter anyway so a persistent failure doesn't refire every idle pass.
             set_setting(self.db.conn(), taste.COUNTER_KEY, "0")
         return True
+
+    def _maybe_score_auditions(self) -> bool:
+        """Score freshly-enriched, unscored auditions against the taste profile (R4b idle pass).
+
+        Idle-tier only (auditions aren't time-critical, and scoring needs the BPM/tags enrichment
+        fills in). Best-effort: a failure must never kill the worker. Returns True iff it scored at
+        least one row (so the loop comes back around). Gated on discovery being enabled — a non-
+        discovery install has no audition queue to rank."""
+        if not self.cfg.discovery.enabled:
+            return False
+        try:
+            return discover.score_auditions(self.db, self.cfg) > 0
+        except Exception:  # scoring is best-effort — a failure must never kill the worker
+            log.exception("audition scoring failed")
+            return False
 
     def _maybe_refill_auditions(self) -> bool:
         """Auto-refill the audition queue when it's run below the low-water mark (R3).

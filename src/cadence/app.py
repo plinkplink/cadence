@@ -50,6 +50,8 @@ _TRACK_COLUMNS = (
     "feedback", "reason_tags", "notes", "genre", "subgenre", "mood", "lastfm_tags", "source_kind",
     # R3 audition loop: provenance + where the audition preview should open ("the drop").
     "discovered_via", "preview_start_sec",
+    # R4b: the taste-ranking score the audition tab sorts by.
+    "candidate_score",
 )
 # Columns stored as JSON arrays — parsed back to lists in the response so the UI never re-decodes.
 _JSON_ARRAY_COLUMNS = ("reason_tags", "lastfm_tags")
@@ -58,6 +60,8 @@ _ORDER_BY = {  # whitelist — never interpolate a user-supplied ORDER BY
     "bpm": "bpm IS NULL, bpm ASC, id DESC",
     "artist": "artist IS NULL, artist COLLATE NOCASE ASC, title COLLATE NOCASE ASC",
     "feedback": "feedback IS NULL, feedback DESC, created_at DESC, id DESC",
+    # R4b: best-ranked auditions first; unscored (NULL, not yet enriched) sink to the bottom.
+    "score": "candidate_score IS NULL, candidate_score DESC, created_at DESC, id DESC",
 }
 
 
@@ -250,7 +254,7 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         subgenre: str | None = None,
         mood: str | None = None,
         hide_downvoted: bool = False,
-        order: str = "created_desc",
+        order: str | None = None,
         limit: int = Query(500, ge=1, le=5000),
         offset: int = Query(0, ge=0),
     ):
@@ -283,6 +287,9 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
             # NULL-safe: keeps unrated (NULL) and any non-downvote; only feedback = -1 is hidden.
             where.append("feedback IS NOT -1")
         clause = (" WHERE " + " AND ".join(where)) if where else ""
+        # R4b: the audition tab ranks by taste score unless the caller asked for another order.
+        if order is None:
+            order = "score" if source_kind == "audition" else "created_desc"
         order_sql = _ORDER_BY.get(order, _ORDER_BY["created_desc"])
 
         conn = db.conn()
@@ -292,7 +299,20 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
             f"SELECT {cols} FROM tracks{clause} ORDER BY {order_sql} LIMIT ? OFFSET ?",
             (*params, limit, offset),
         ).fetchall()
-        return {"tracks": [_shape(dict(r)) for r in rows], "total": total}
+        # R4b: attach a derived "why" line to scored (audition) rows from the live taste profile —
+        # read-only, like library_bytes; never stored. Loaded once per request, only when needed.
+        shaped = [_shape(dict(r)) for r in rows]
+        if any(t.get("candidate_score") is not None for t in shaped):
+            profile = taste.load_profile(conn)
+            for t in shaped:
+                if t.get("candidate_score") is not None:
+                    t["score_why"] = discover.explain(
+                        tags=(t.get("lastfm_tags") or []) + [t.get("subgenre"), t.get("genre"),
+                                                              t.get("mood")],
+                        artist=t.get("artist"),
+                        profile=profile,
+                    )
+        return {"tracks": shaped, "total": total}
 
     @app.get("/api/tracks/{track_id}")
     def get_track(track_id: int):
