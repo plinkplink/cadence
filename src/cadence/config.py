@@ -47,8 +47,28 @@ class LLM:
 
 
 @dataclass(frozen=True)
+class BandPreset:
+    name: str           # label shown in the builder dropdown
+    bpm_min: int
+    bpm_max: int
+    harmonic: bool      # whether the preset opts into harmonic-multiple matching by default
+
+
+@dataclass(frozen=True)
 class BPM:
     default_band: tuple[int, int]
+    presets: tuple[BandPreset, ...]   # Part A1 stride→BPM zones offered in the builder
+
+
+# Part A1 harmonic stride→BPM zones (the search space). The native running band matches exactly;
+# the harmonic zones lean on ×0.5/×1.5/×2 matching to pull in halftime/techno tempos (and recover
+# octave-mis-tagged tracks). Used when config.toml omits `[bpm].presets`.
+_DEFAULT_PRESETS: tuple["BandPreset", ...] = (
+    BandPreset("DnB / footwork — 170–190 (native)", 170, 190, False),
+    BandPreset("Halftime / trap — 85–95 (÷2)", 85, 95, True),
+    BandPreset("Industrial techno / EBM — 113–127 (Gesaffelstein)", 113, 127, True),
+    BandPreset("Techno / hard dance — 128–143", 128, 143, True),
+)
 
 
 @dataclass(frozen=True)
@@ -111,6 +131,20 @@ def from_dict(data: dict) -> Config:
         raise ValueError(f"[download].transcode must be 'native' or 'mp3', got {transcode!r}")
 
     band = bpm.get("default_band", [165, 175])
+    raw_presets = bpm.get("presets")
+    presets = (
+        tuple(
+            BandPreset(
+                name=str(p["name"]),
+                bpm_min=int(p["min"]),
+                bpm_max=int(p["max"]),
+                harmonic=bool(p.get("harmonic", False)),
+            )
+            for p in raw_presets
+        )
+        if raw_presets
+        else _DEFAULT_PRESETS
+    )
 
     return Config(
         paths=Paths(
@@ -132,7 +166,7 @@ def from_dict(data: dict) -> Config:
             model=llm.get("model", ""),
             gateway_token=llm.get("gateway_token", ""),
         ),
-        bpm=BPM(default_band=(int(band[0]), int(band[1]))),
+        bpm=BPM(default_band=(int(band[0]), int(band[1])), presets=presets),
         device=Device(
             mount=dev.get("mount", ""),
             size_cap_gb=float(dev.get("size_cap_gb", 60)),

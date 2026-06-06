@@ -25,6 +25,16 @@ gateway_token = ""          # optional; only if you front Ollama with an auth pr
 
 [bpm]
 default_band = [165, 175]  # running cadence target (Phase 2)
+# Playlist-builder band presets (R5). Each is a stride→BPM zone from the discovery plan's Part A1.
+# `harmonic = true` opts the preset into harmonic-multiple matching: a track also fits if its BPM
+# ×0.5 / ×1.5 / ×2 lands in the band — this opens the halftime/techno zones from a running-tempo
+# library and cancels librosa octave error. Omit this whole key to use the built-in A1 defaults.
+presets = [
+    { name = "DnB / footwork — 170–190 (native)", min = 170, max = 190, harmonic = false },
+    { name = "Halftime / trap — 85–95 (÷2)", min = 85, max = 95, harmonic = true },
+    { name = "Industrial techno / EBM — 113–127 (Gesaffelstein)", min = 113, max = 127, harmonic = true },
+    { name = "Techno / hard dance — 128–143", min = 128, max = 143, harmonic = true },
+]
 
 [device]
 # Phase 4 device sync. Headless server = no automounter: the cadence-sync oneshot mounts the
