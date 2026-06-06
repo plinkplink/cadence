@@ -7,6 +7,10 @@ Read-only enrichment and discovery:
 - `similar_artists` / `top_tracks` (R3): expand a *liked* artist into similar artists
   (`artist.getSimilar`) and pull each one's signature tracks (`artist.getTopTracks`) — the raw
   material the audition loop resolves to YouTube and enqueues.
+- `tag_top_tracks` (R3 follow-up): the "browse by micro-genre" candidate source — given a liked
+  *tag* (e.g. `neurofunk`, `halftime`), fetch the tag's top tracks (`tag.getTopTracks`) as
+  ready-made `(artist, title)` pairs. This robust API replaces the deferred Bandcamp/RYM tag-page
+  scrapers, which are Cloudflare/JS-gated and not viable from a headless server.
 
 Mirrors `art.py`'s shape: every call goes through an injectable `HttpGet` seam so the gate test
 stays offline. The two return contracts differ deliberately:
@@ -137,6 +141,46 @@ def top_tracks(artist: str, cfg: Config, *, http_get: HttpGet | None = None) -> 
         if name:
             titles.append(name)
     return titles[: cfg.lastfm.num_top_tracks]
+
+
+def tag_top_tracks(
+    tag: str, cfg: Config, *, http_get: HttpGet | None = None
+) -> list[tuple[str, str]]:
+    """Best-effort top `(artist, title)` pairs for a Last.fm `tag` (`tag.getTopTracks`), capped at
+    `cfg.lastfm.num_tag_tracks`. `[]` on any failure (best-effort, like `top_tracks`).
+
+    This is the R3-follow-up "browse by micro-genre" source: a liked sub-genre tag (neurofunk,
+    halftime, industrial-techno) yields its signature tracks directly, ready to resolve to YouTube.
+    Names keep their original casing (they feed a `ytsearch` query, not a key)."""
+    if not tag or not cfg.lastfm.api_key:
+        return []
+    get = http_get or _http_get
+
+    params = {
+        "method": "tag.getTopTracks",
+        "tag": tag,
+        "api_key": cfg.lastfm.api_key,
+        "format": "json",
+        "limit": cfg.lastfm.num_tag_tracks,
+    }
+    try:
+        raw = get(cfg.lastfm.base_url, params=params)
+        if not raw:
+            return []
+        tracks = json.loads(raw).get("tracks", {}).get("track", [])
+    except (ValueError, KeyError, AttributeError) as e:
+        log.debug("Last.fm tag.getTopTracks failed for %s: %s", tag, e)
+        return []
+    pairs: list[tuple[str, str]] = []
+    for track in tracks:
+        if not isinstance(track, dict):
+            continue
+        title = (track.get("name") or "").strip()
+        artist = track.get("artist")
+        name = (artist.get("name") or "").strip() if isinstance(artist, dict) else ""
+        if name and title:
+            pairs.append((name, title))
+    return pairs[: cfg.lastfm.num_tag_tracks]
 
 
 def _http_get(url: str, *, params: dict | None = None) -> bytes | None:

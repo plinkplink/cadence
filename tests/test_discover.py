@@ -17,16 +17,33 @@ def _active(cfg, **disc_over):
 
 
 def _add(db, *, youtube_id, artist=None, title=None, feedback=None,
-         source_kind="manual", status="ready", reason_tags=None):
+         source_kind="manual", status="ready", reason_tags=None,
+         lastfm_tags=None, subgenre=None, genre=None):
     now = "2026-01-01T00:00:00+00:00"
     db.conn().execute(
         "INSERT INTO tracks (youtube_id, source_url, raw_title, artist, title, feedback, "
-        "reason_tags, source_kind, status, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "reason_tags, lastfm_tags, subgenre, genre, source_kind, status, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (youtube_id, f"https://y/{youtube_id}", title or "", artist, title, feedback,
-         reason_tags, source_kind, status, now, now),
+         reason_tags, lastfm_tags, subgenre, genre, source_kind, status, now, now),
     )
     db.conn().commit()
+
+
+def _tag_tracks(mapping):
+    """Fake `lastfm.tag_top_tracks`: returns mapping[tag] ([(artist,title),…]); counts calls."""
+    def tag_tracks(tag, cfg):
+        tag_tracks.calls.append(tag)
+        return list(mapping.get(tag, []))
+    tag_tracks.calls = []
+    return tag_tracks
+
+
+def _none_tag_tracks():
+    """A tag fake that must never be called (used to prove the tag source stays dormant)."""
+    def tag_tracks(tag, cfg):
+        raise AssertionError(f"tag source must not run; called for {tag!r}")
+    return tag_tracks
 
 
 def _similar(mapping):
@@ -162,6 +179,96 @@ def test_stale_cache_is_refetched(db, cfg):
     discover.refill_auditions(db, _active(cfg, cache_ttl_days=7),
                               similar=sim, top_tracks=_top_tracks(), resolve=_resolve())
     assert sim.calls == ["Noisia"]   # TTL expired → went back to Last.fm
+
+
+# --- R3 follow-up: tag source --------------------------------------------------
+
+
+def test_tag_source_enqueues_from_liked_tags(db, cfg):
+    _add(db, youtube_id="seed0000000", artist="Noisia", feedback=2, lastfm_tags='["neurofunk"]')
+    result = discover.refill_auditions(
+        db, _active(cfg),
+        similar=_similar({}),                       # no similar-artist candidates — isolate the tag source
+        top_tracks=_top_tracks(),
+        tag_tracks=_tag_tracks({"neurofunk": [("Phace", "Imho")]}),
+        resolve=_resolve(),
+    )
+    rows = _auditions(db)
+    assert result.tag_seeds == 1 and result.enqueued == 1 and len(rows) == 1
+    assert rows[0]["discovered_via"] == "lastfm:tag:neurofunk"
+
+
+def test_tag_blocklist_filters_a_tag(db, cfg):
+    _add(db, youtube_id="seed0000000", artist="Noisia", feedback=2,
+         lastfm_tags='["pop", "neurofunk"]')
+    tags = _tag_tracks({"neurofunk": [("Phace", "Imho")], "pop": [("Someone", "Hit")]})
+    result = discover.refill_auditions(
+        db, _active(cfg, tag_blocklist=("pop",)),
+        similar=_similar({}), top_tracks=_top_tracks(), tag_tracks=tags, resolve=_resolve(),
+    )
+    assert tags.calls == ["neurofunk"]              # "pop" was guarded out before any query
+    assert result.enqueued == 1
+
+
+def test_artist_guard_applies_to_tag_candidates(db, cfg):
+    _add(db, youtube_id="seed0000000", artist="Noisia", feedback=2, lastfm_tags='["neurofunk"]')
+    _add(db, youtube_id="down0000000", artist="Skrillex", feedback=-1)   # downvoted → blocked
+    result = discover.refill_auditions(
+        db, _active(cfg),
+        similar=_similar({}), top_tracks=_top_tracks(),
+        tag_tracks=_tag_tracks({"neurofunk": [("Skrillex", "Bangarang"), ("Mefjus", "Blade")]}),
+        resolve=_resolve(),
+    )
+    assert result.enqueued == 1                      # only Mefjus survived; Skrillex guarded
+
+
+def test_sources_share_batch_round_robin(db, cfg):
+    _add(db, youtube_id="seed0000000", artist="Noisia", feedback=2, lastfm_tags='["neurofunk"]')
+    result = discover.refill_auditions(
+        db, _active(cfg, refill_batch=4),
+        similar=_similar({"Noisia": ["A", "B", "C", "D"]}),
+        top_tracks=_top_tracks(),
+        tag_tracks=_tag_tracks({"neurofunk": [("T1", "x"), ("T2", "y"), ("T3", "z"), ("T4", "w")]}),
+        resolve=_resolve(),
+    )
+    vias = [r["discovered_via"] for r in _auditions(db)]
+    assert result.enqueued == 4
+    # round-robin → neither source starves: each contributes 2 of the 4 slots.
+    assert sum(v == "lastfm:similar:Noisia" for v in vias) == 2
+    assert sum(v == "lastfm:tag:neurofunk" for v in vias) == 2
+
+
+def test_liked_tags_ranked_by_weight(db, cfg):
+    # banger (feedback=2) tag outweighs an up-rated (feedback=1) tag; only the top seed is queried.
+    _add(db, youtube_id="bang0000000", artist="A", feedback=2, lastfm_tags='["darkstep"]')
+    _add(db, youtube_id="up000000000", artist="B", feedback=1, lastfm_tags='["jungle"]')
+    tags = _tag_tracks({"darkstep": [("Current Value", "Hz")], "jungle": [("X", "Y")]})
+    discover.refill_auditions(
+        db, _active(cfg, num_tag_seeds=1),
+        similar=_similar({}), top_tracks=_top_tracks(), tag_tracks=tags, resolve=_resolve(),
+    )
+    assert tags.calls == ["darkstep"]               # heavier-weighted tag wins the single seed slot
+
+
+def test_num_tag_seeds_bounds_tags_queried(db, cfg):
+    _add(db, youtube_id="seed0000000", artist="A", feedback=2, lastfm_tags='["a","b","c","d"]')
+    tags = _tag_tracks({})                            # all empty — we only care which tags are queried
+    discover.refill_auditions(
+        db, _active(cfg, num_tag_seeds=2),
+        similar=_similar({}), top_tracks=_top_tracks(), tag_tracks=tags, resolve=_resolve(),
+    )
+    assert tags.calls == ["a", "b"]                  # ties broken alphabetically, capped at 2
+
+
+def test_tag_seeding_disabled_keeps_tag_source_dormant(db, cfg):
+    _add(db, youtube_id="seed0000000", artist="Noisia", feedback=2, lastfm_tags='["neurofunk"]')
+    result = discover.refill_auditions(
+        db, _active(cfg, tag_seeding=False),
+        similar=_similar({"Noisia": ["Phace"]}), top_tracks=_top_tracks(),
+        tag_tracks=_none_tag_tracks(),               # asserts it is never called
+        resolve=_resolve(),
+    )
+    assert result.tag_seeds == 0 and result.enqueued == 1   # only the similar source ran
 
 
 def test_count_unrated_auditions(db, cfg):

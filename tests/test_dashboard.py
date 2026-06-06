@@ -423,7 +423,8 @@ def test_discover_refill_runs_when_enabled(cfg, monkeypatch):
     with TestClient(app) as c:
         resp = c.post("/api/discover/refill")
         assert resp.status_code == 200
-        assert resp.json() == {"seeds": 2, "candidates": 5, "enqueued": 3, "skipped": 2}
+        assert resp.json() == {"seeds": 2, "tag_seeds": 0, "candidates": 5,
+                               "enqueued": 3, "skipped": 2}
 
 
 def test_audition_upvote_promotes_to_manual(client):
