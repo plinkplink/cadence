@@ -43,14 +43,18 @@ def _insert_ready(
     trim_start_sec: float | None = 0.0,
     trim_end_sec: float | None = 100.0,
     status: str = "ready",
+    feedback: int | None = None,
+    source_kind: str = "manual",
 ) -> int:
     conn = db.conn()
     cur = conn.execute(
         "INSERT INTO tracks (youtube_id, source_url, raw_title, artist, title, tags_cleaned, "
-        "duration_sec, filepath, trim_start_sec, trim_end_sec, status, created_at, updated_at) "
-        "VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "duration_sec, filepath, trim_start_sec, trim_end_sec, status, feedback, source_kind, "
+        "created_at, updated_at) "
+        "VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (youtube_id, f"https://youtu.be/{youtube_id}", artist, title, tags_cleaned,
-         duration_sec, filepath, trim_start_sec, trim_end_sec, status, created_at, created_at),
+         duration_sec, filepath, trim_start_sec, trim_end_sec, status, feedback, source_kind,
+         created_at, created_at),
     )
     conn.commit()
     return cur.lastrowid
@@ -159,6 +163,21 @@ def test_select_tracks_excludes_non_ready(db, cfg, tmp_path):
                   created_at="2026-01-03", status="queued")
     keep, _ = sync.select_tracks(db, _device_cfg(cfg, size_cap_gb=60))
     assert [k["youtube_id"] for k in keep] == ["readyaaaaaa"]
+
+
+def test_select_tracks_excludes_downvoted_and_auditions(db, cfg, tmp_path):
+    # R1: a downvote stays in the library (negative signal) but leaves the player; an unrated
+    # audition is vetted at the desk before it can sync. Both are excluded from the device set.
+    _insert_ready(db, youtube_id="keepaaaaaaa", filepath=_stub_library_file(tmp_path, "k.opus"),
+                  created_at="2026-01-01")
+    _insert_ready(db, youtube_id="upvotedbbbb", filepath=_stub_library_file(tmp_path, "u.opus"),
+                  created_at="2026-01-02", feedback=1)
+    _insert_ready(db, youtube_id="downvotedcc", filepath=_stub_library_file(tmp_path, "d.opus"),
+                  created_at="2026-01-03", feedback=-1)
+    _insert_ready(db, youtube_id="auditioneee", filepath=_stub_library_file(tmp_path, "a.opus"),
+                  created_at="2026-01-04", source_kind="audition")
+    keep, _ = sync.select_tracks(db, _device_cfg(cfg, size_cap_gb=60))
+    assert sorted(k["youtube_id"] for k in keep) == ["keepaaaaaaa", "upvotedbbbb"]
 
 
 # ---- reconcile: copy / skip / delete -----------------------------------------

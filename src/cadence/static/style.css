@@ -149,6 +149,22 @@ button.icon:hover { color: var(--fg); background: var(--panel-2); }
 .track-card .meta .a { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .track-card .meta .facts { font-size: 11px; margin-top: 4px; }
 
+/* Feedback ratings + reason chips (R1) */
+.filters label.check { color: var(--fg); }
+.fb { display: inline-flex; gap: 0; vertical-align: middle; }
+.fb-btn { filter: grayscale(1) opacity(0.45); font-size: 14px; padding: 2px 4px; }
+.fb-btn:hover { filter: grayscale(0.3) opacity(0.85); background: var(--panel-2); }
+.fb-btn.on { filter: none; }
+.track-card .card-fb { margin-top: 6px; }
+.fb-edit { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 10px; }
+.fb-edit .fb-rate { display: flex; gap: 4px; margin-bottom: 8px; }
+.fb-edit .fb-btn { font-size: 18px; padding: 2px 6px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.chip { background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px;
+  padding: 3px 10px; font-size: 12px; color: var(--muted); }
+.chip:hover { color: var(--fg); }
+.chip.on { background: #1f3a4a; color: #9ad2ff; border-color: var(--accent); }
+
 /* Combined editor modal */
 .edit-box { min-width: 560px; max-width: 90vw; }
 .edit-grid { display: flex; gap: 18px; align-items: flex-start; }

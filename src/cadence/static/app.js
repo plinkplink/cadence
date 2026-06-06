@@ -36,6 +36,20 @@ const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const artUrl = (id) => `/api/tracks/${id}/art`;
 
+// Feedback ratings (the R1 recommendation signal) and the quick reason chips.
+const FEEDBACK = [
+  { v: -1, icon: '👎', title: 'downvote — drops from the player next sync' },
+  { v: 1, icon: '👍', title: 'upvote' },
+  { v: 2, icon: '🔥', title: 'banger' },
+];
+const REASON_TAGS = ['too_repetitive', 'great_highs', 'too_poppy', 'buildup_too_long', 'wrong_energy'];
+
+function feedbackButtons(t) {
+  return `<span class="fb" data-id="${t.id}">` + FEEDBACK.map((f) =>
+    `<button data-fb="${f.v}" class="icon fb-btn${t.feedback === f.v ? ' on' : ''}" title="${esc(f.title)}">${f.icon}</button>`
+  ).join('') + '</span>';
+}
+
 // --- tabs --------------------------------------------------------------------
 
 $$('#tabs button').forEach((btn) => btn.addEventListener('click', () => {
@@ -76,6 +90,7 @@ async function loadLibrary() {
   if (status) params.set('status', status);
   if (bmin) params.set('bpm_min', bmin);
   if (bmax) params.set('bpm_max', bmax);
+  if ($('#f-hide-down').checked) params.set('hide_downvoted', '1');
   try {
     const data = await api(`/api/tracks?${params}`);
     libTracks = data.tracks;
@@ -121,6 +136,7 @@ function renderList() {
       <td>${esc(t.audio_format || '')}</td>
       <td><span class="status ${esc(t.status)}">${esc(t.status)}</span></td>
       <td class="actions">
+        ${feedbackButtons(t)}
         <button data-edit="${t.id}" class="icon" title="Edit">✎</button>
         <button data-del="${t.id}" class="icon" title="Delete">🗑</button>
       </td>
@@ -139,6 +155,7 @@ function renderGrid() {
         <div class="t" title="${esc(t.title || '')}">${esc(t.title || t.raw_title || '')}</div>
         <div class="a muted" title="${esc(t.artist || '')}">${esc(t.artist || t.channel || '')}</div>
         <div class="facts muted">${fmt1(t.bpm)} bpm · ${fmtDur(t.duration_sec)} · ${fmtMB(t.library_bytes)}</div>
+        <div class="card-fb">${feedbackButtons(t)}</div>
       </div>
     </div>`).join('');
   wireRows('#lib-grid .track-card');
@@ -151,7 +168,28 @@ function wireRows(sel) {
   $$(`${sel} [data-del]`).forEach((b) => b.addEventListener('click', (e) => {
     e.stopPropagation(); deleteTrack(b.dataset.del);
   }));
+  $$(`${sel} [data-fb]`).forEach((b) => b.addEventListener('click', (e) => {
+    e.stopPropagation(); setFeedback(b.closest('.fb').dataset.id, Number(b.dataset.fb));
+  }));
   $$(sel).forEach((row) => row.addEventListener('click', () => openLightbox(row.dataset.id)));
+}
+
+async function setFeedback(id, value) {
+  const t = libTracks.find((x) => String(x.id) === String(id));
+  const next = (t && t.feedback === value) ? null : value;   // re-click the active rating to clear it
+  try {
+    await api(`/api/tracks/${id}/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      // preserve any reason chips / notes already on the row — this only changes the rating
+      body: JSON.stringify({ feedback: next, reason_tags: (t && t.reason_tags) || [], notes: (t && t.notes) || null }),
+    });
+    if (t) t.feedback = next;
+    toast(next === -1 ? 'downvoted — leaves the player next sync' : (next == null ? 'rating cleared' : 'saved'));
+    // hide-downvoted is a server filter, so a fresh downvote must round-trip to drop the row
+    if (next === -1 && $('#f-hide-down').checked) loadLibrary();
+    else renderLibrary();
+  } catch (e) { toast(`feedback: ${e.message}`, true); }
 }
 
 async function deleteTrack(id) {
@@ -179,6 +217,7 @@ $$('#lib-table thead th[data-sort]').forEach((th) => th.addEventListener('click'
   renderLibrary();
 }));
 $('#f-apply').addEventListener('click', loadLibrary);
+$('#f-hide-down').addEventListener('change', loadLibrary);
 $('#f-q').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadLibrary(); });
 
 async function loadStorage() {
@@ -202,9 +241,11 @@ $('#lightbox').addEventListener('click', () => $('#lightbox').classList.add('hid
 // --- combined editor: cover + audio + trim ----------------------------------
 
 let editId = null;
+let editFb = { feedback: null, reason_tags: [] };
 async function openEdit(id) {
   editId = id;
   $('#trim-err').textContent = '';
+  $('#fb-status').textContent = '';
   try {
     const t = await api(`/api/tracks/${id}`);
     $('#edit-track').textContent = `${t.artist || ''} — ${t.title || t.raw_title || ''}`;
@@ -215,9 +256,47 @@ async function openEdit(id) {
     $('#trim-start').value = t.trim_start_sec ?? 0;
     $('#trim-end').value = t.trim_end_sec ?? (t.duration_sec ?? 0);
     $('#trim-dur').textContent = `duration: ${fmtDur(t.duration_sec)} (${fmt1(t.duration_sec)}s)`;
+    editFb = { feedback: t.feedback ?? null, reason_tags: Array.isArray(t.reason_tags) ? [...t.reason_tags] : [] };
+    $('#edit-notes').value = t.notes || '';
+    renderEditFb();
     $('#edit-modal').classList.remove('hidden');
   } catch (e) { toast(`edit: ${e.message}`, true); }
 }
+
+function renderEditFb() {
+  $('#edit-fb').innerHTML = FEEDBACK.map((f) =>
+    `<button data-efb="${f.v}" class="icon fb-btn${editFb.feedback === f.v ? ' on' : ''}" title="${esc(f.title)}">${f.icon}</button>`).join('');
+  $('#edit-chips').innerHTML = REASON_TAGS.map((c) =>
+    `<button data-chip="${c}" class="chip${editFb.reason_tags.includes(c) ? ' on' : ''}">${c.replace(/_/g, ' ')}</button>`).join('');
+  $$('#edit-fb [data-efb]').forEach((b) => b.addEventListener('click', () => {
+    const v = Number(b.dataset.efb);
+    editFb.feedback = editFb.feedback === v ? null : v;     // toggle the rating off on re-click
+    renderEditFb();
+  }));
+  $$('#edit-chips [data-chip]').forEach((b) => b.addEventListener('click', () => {
+    const c = b.dataset.chip;
+    const i = editFb.reason_tags.indexOf(c);
+    if (i >= 0) editFb.reason_tags.splice(i, 1); else editFb.reason_tags.push(c);
+    renderEditFb();
+  }));
+}
+
+$('#fb-save').addEventListener('click', async () => {
+  try {
+    await api(`/api/tracks/${editId}/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        feedback: editFb.feedback,
+        reason_tags: editFb.reason_tags,
+        notes: $('#edit-notes').value.trim() || null,
+      }),
+    });
+    $('#fb-status').textContent = 'saved';
+    toast('feedback saved');
+    loadLibrary();
+  } catch (e) { $('#fb-status').textContent = e.message; }
+});
 
 $('#edit-cancel').addEventListener('click', closeEdit);
 function closeEdit() {

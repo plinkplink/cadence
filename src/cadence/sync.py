@@ -115,16 +115,20 @@ def select_tracks(db: Database, cfg: Config) -> tuple[list[dict], list[dict]]:
     """Return `(keep, dropped)` ready tracks, greedily filling the size cap.
 
     Only `status='ready'` is eligible — `duplicate`/`error`/`queued`/in-flight rows are
-    excluded by the query, so a still-downloading file can never be picked up. Members of any
-    enabled BPM-band playlist are kept *first* (so a band's `.m3u` never references a file the
-    cap rotated out from under it), then the remaining cap is filled newest-first. When the set
-    exceeds `[device].size_cap_gb`, the *oldest* non-member tracks rotate out; sizes are
-    estimated from duration so we never have to encode-then-discard.
+    excluded by the query, so a still-downloading file can never be picked up. Two R1 signals
+    also keep tracks off the device while leaving the library row intact: a **downvote**
+    (`feedback = -1`, retained as permanent negative signal for the recommender) and an
+    **unrated audition** (`source_kind = 'audition'`, vetted at the desk before it can sync).
+    Members of any enabled BPM-band playlist are kept *first* (so a band's `.m3u` never
+    references a file the cap rotated out from under it), then the remaining cap is filled
+    newest-first. When the set exceeds `[device].size_cap_gb`, the *oldest* non-member tracks
+    rotate out; sizes are estimated from duration so we never have to encode-then-discard.
     """
     rows = db.conn().execute(
         "SELECT id, youtube_id, filepath, artist, title, tags_cleaned, duration_sec, "
         "trim_start_sec, trim_end_sec, created_at, updated_at FROM tracks "
         "WHERE status = 'ready' AND filepath IS NOT NULL "
+        "AND feedback IS NOT -1 AND source_kind != 'audition' "
         "ORDER BY created_at DESC, id DESC"
     ).fetchall()
 

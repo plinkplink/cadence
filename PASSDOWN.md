@@ -3,6 +3,40 @@
 Operational handoff between build sessions. The frozen design lives in [Cadence.md](Cadence.md);
 this file is the running log of "done / deferred / gotchas". Newest at top.
 
+## R1 — RECOMMENDATION ENGINE, feedback capture: COMPLETE (this session)
+
+First phase of the discovery-engine build (full design: `~/.claude/plans/i-need-help-finding-
+elegant-newt.md`; phases R1–R5). Branch `recommender-r1-feedback`, off `main` (the rebake PR #12
+it depends on is already merged). Suite **84 pass / 3 smoke deselected** (was 79). What landed:
+
+- **Schema (additive, one migration pass).** Twelve nullable columns added to `tracks` in BOTH
+  `db.SCHEMA` (for fresh DBs) and the new `Database._ADDED_COLUMNS` migration loop (`ALTER TABLE
+  ADD COLUMN` for existing DBs) — the same dual pattern Phase 2 used for `channel`, which is now
+  folded into that loop. R1 only *uses* `feedback`/`reason_tags`/`notes`/`source_kind`; the rest
+  (`genre`/`subgenre`/`mood`/`lastfm_tags`/`discovered_via`/`candidate_score`/`preview_start_sec`/
+  `play_count`) are R2–R4 room added now so later phases only ever populate, never re-migrate.
+  **`source_kind TEXT NOT NULL DEFAULT 'manual'` and `play_count INTEGER NOT NULL DEFAULT 0`** —
+  SQLite backfills the constant default on existing rows. ⚠️ **Migration already applied to the
+  live `var/cadence.db`** this session (196 tracks / 192 ready preserved, integrity `ok`); it's
+  idempotent, so the service's `init()` on restart is a no-op against it.
+- **API.** `POST /api/tracks/{id}/feedback` `{feedback: -1|1|2|null, reason_tags[], notes?}` —
+  validates the rating, stores empty chips/blank notes as NULL, and **deliberately does NOT bump
+  `updated_at`** (feedback doesn't change baked audio, so it must not trigger a sync re-bake).
+  `GET /api/tracks` gained `feedback`/`source_kind`/`hide_downvoted` filters + an `order=feedback`
+  option. JSON-array columns (`reason_tags`/`lastfm_tags`) are decoded to lists in the response
+  via the new `_shape()` (replaces `_with_size` at the two list/detail sites).
+- **Sync exclusion (the downvote two-for-one).** `sync.select_tracks` now also excludes
+  `feedback = -1` (NULL-safe `feedback IS NOT -1`) **and** `source_kind = 'audition'`. A downvote
+  stays in the library as permanent negative signal but leaves the player at the next reconcile;
+  unrated auditions (R3) never reach the device. `projected_device_bytes` and the `.m3u` reconcile
+  inherit this for free (they run off the same `select_tracks` keep set).
+- **UI.** Inline 👎/👍/🔥 rating buttons on every library row + grid card (click the active one to
+  clear); reason chips + a notes box live in the existing edit modal (its own "Save feedback").
+  A **"hide downvoted" library filter defaults ON** (a server-side `hide_downvoted` param, so a
+  fresh downvote round-trips `loadLibrary()` to drop the row). Desk-only — does not touch the device.
+- **Deferred to later PRs:** R2 (LLM/Last.fm characterization) → R3 (audition loop) → R4 (taste
+  profile) → R5 (harmonic BPM bands). Suggested order in the plan is R1→R5→R2→R3→R4.
+
 ## Phase 4 — DASHBOARD: COMPLETE, gate (a) green (this session)
 
 The capstone web UI landed (branch `phase4-dashboard`). FastAPI now serves a dark-themed,
