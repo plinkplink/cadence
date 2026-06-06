@@ -356,16 +356,18 @@ class Worker:
                 progress = True
 
         # R2 Last.fm: crowd tags for the cleaned artist. Only runs when a key is configured
-        # (cfg.lastfm.active). lastfm_done flips only on a non-empty result, so a transient miss
-        # retries on a later idle pass (self-healing, like album art).
+        # (cfg.lastfm.active). A completed query (even an empty one — many artists simply have no
+        # tags) flips lastfm_done so the track settles; only a transient HTTP failure (None) is
+        # left for a later retry. Flipping on empty is what stops a no-tags artist from looping
+        # forever and starving every track behind it in the enrich queue.
         if tags_ok and not is_duplicate and self.cfg.lastfm.active and not row["lastfm_done"]:
             tags = self._lastfm_tags(artist, self.cfg)
-            if tags:
-                self._set(track_id, lastfm_tags=json.dumps(tags), lastfm_done=1)
-                log.info("track %s Last.fm tags: %s", track_id, ", ".join(tags))
-                progress = True
+            if tags is None:
+                log.info("track %s: Last.fm fetch failed this pass; will retry", track_id)
             else:
-                log.info("track %s: no Last.fm tags this pass; will retry", track_id)
+                self._set(track_id, lastfm_tags=json.dumps(tags) if tags else None, lastfm_done=1)
+                log.info("track %s Last.fm tags: %s", track_id, ", ".join(tags) or "(none)")
+                progress = True
 
         return progress
 

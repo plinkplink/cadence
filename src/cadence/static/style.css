@@ -89,7 +89,7 @@ input, select, textarea {
   padding: 6px 8px;
   font-size: 13px;
 }
-input[type=number] { width: 80px; }
+input[type=number] { width: 94px; }
 textarea { width: 100%; resize: vertical; font-family: ui-monospace, monospace; }
 
 /* Tables */

@@ -30,14 +30,20 @@ log = logging.getLogger("cadence.lastfm")
 HttpGet = Callable[..., bytes | None]
 
 
-def top_tags(artist: str, cfg: Config, *, http_get: HttpGet | None = None) -> list[str]:
-    """Best-effort top crowd tags for `artist`, capped at `cfg.lastfm.num_tags`. [] on any failure.
+def top_tags(artist: str, cfg: Config, *, http_get: HttpGet | None = None) -> list[str] | None:
+    """Top crowd tags for `artist`, capped at `cfg.lastfm.num_tags`.
 
-    Returns lowercase tag names ordered by Last.fm's popularity ranking. An empty list means
-    "nothing this pass" — the worker leaves `lastfm_done` unset so a later idle pass retries
-    (same self-healing contract as album art)."""
-    if not artist or not cfg.lastfm.api_key:
-        return []
+    Return semantics distinguish a *completed* query from a *retryable* one — the worker keys
+    `lastfm_done` off this so it never loops on an artist Last.fm simply has no tags for:
+
+    - `list` (possibly **empty**): the query completed. Many artists (and our "Unknown Artist"
+      placeholder) legitimately have no tags — that's a terminal `[]`, not a reason to retry.
+    - `None`: a transient HTTP failure (non-200 / network error, incl. rate-limiting during a
+      bulk backfill). The worker leaves `lastfm_done` unset so a later idle pass retries.
+
+    Tag names come back lowercased, ordered by Last.fm's popularity ranking."""
+    if not artist or artist == "Unknown Artist" or not cfg.lastfm.api_key:
+        return []   # nothing queryable — terminal, don't spin on it
     get = http_get or _http_get
 
     params = {
@@ -47,14 +53,14 @@ def top_tags(artist: str, cfg: Config, *, http_get: HttpGet | None = None) -> li
         "format": "json",
         "autocorrect": "1",   # let Last.fm normalize minor artist-name variations
     }
+    raw = get(cfg.lastfm.base_url, params=params)
+    if raw is None:
+        return None   # transient HTTP failure — retry on a later pass
     try:
-        raw = get(cfg.lastfm.base_url, params=params)
-        if not raw:
-            return []
         tags = json.loads(raw).get("toptags", {}).get("tag", [])
     except (ValueError, KeyError, AttributeError) as e:
-        log.debug("Last.fm getTopTags failed for %s: %s", artist, e)
-        return []
+        log.debug("Last.fm getTopTags unparseable for %s: %s", artist, e)
+        return []   # garbage 200 body — treat as "no tags", terminal (don't loop)
 
     names = []
     for tag in tags:

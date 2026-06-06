@@ -43,13 +43,21 @@ def test_top_tags_sends_api_key_and_artist(cfg):
     assert get.seen["params"]["method"] == "artist.getTopTags"
 
 
-def test_top_tags_empty_on_http_none(cfg):
-    assert lastfm.top_tags("X", _active(cfg), http_get=lambda url, *, params=None: None) == []
+def test_top_tags_none_on_http_failure(cfg):
+    # A transient HTTP failure is retryable → None (the worker leaves lastfm_done unset).
+    assert lastfm.top_tags("X", _active(cfg), http_get=lambda url, *, params=None: None) is None
 
 
 def test_top_tags_empty_on_bad_json(cfg):
+    # A garbage 200 body is terminal "no tags" → [] (don't loop on it).
     assert lastfm.top_tags("X", _active(cfg),
                            http_get=lambda url, *, params=None: b"<html>nope") == []
+
+
+def test_top_tags_empty_on_completed_query_with_no_tags(cfg):
+    # The common case for obscure artists: a real 200 with an empty tag list → terminal [].
+    payload = {"toptags": {"tag": []}}
+    assert lastfm.top_tags("Obscure", _active(cfg), http_get=_json_get(payload)) == []
 
 
 def test_top_tags_empty_without_key(cfg):
@@ -59,5 +67,9 @@ def test_top_tags_empty_without_key(cfg):
     assert lastfm.top_tags("X", cfg, http_get=boom) == []
 
 
-def test_top_tags_empty_for_blank_artist(cfg):
-    assert lastfm.top_tags("", _active(cfg), http_get=lambda *a, **k: None) == []
+def test_top_tags_empty_for_blank_or_unknown_artist(cfg):
+    # Neither a blank name nor the "Unknown Artist" placeholder is worth a network round-trip.
+    def boom(url, *, params=None):
+        raise AssertionError("must not query for an unqueryable artist")
+    assert lastfm.top_tags("", _active(cfg), http_get=boom) == []
+    assert lastfm.top_tags("Unknown Artist", _active(cfg), http_get=boom) == []
