@@ -46,11 +46,16 @@ _TRACK_COLUMNS = (
     "id", "youtube_id", "artist", "title", "album", "channel", "raw_title", "status",
     "duration_sec", "bpm", "loudness_lufs", "audio_format", "audio_codec", "bitrate_kbps",
     "trim_start_sec", "trim_end_sec", "tags_cleaned", "created_at", "updated_at", "error_msg",
+    # R1 feedback/attributes (the recommendation-engine signal the UI reads/writes).
+    "feedback", "reason_tags", "notes", "genre", "subgenre", "mood", "lastfm_tags", "source_kind",
 )
+# Columns stored as JSON arrays — parsed back to lists in the response so the UI never re-decodes.
+_JSON_ARRAY_COLUMNS = ("reason_tags", "lastfm_tags")
 _ORDER_BY = {  # whitelist — never interpolate a user-supplied ORDER BY
     "created_desc": "created_at DESC, id DESC",
     "bpm": "bpm IS NULL, bpm ASC, id DESC",
     "artist": "artist IS NULL, artist COLLATE NOCASE ASC, title COLLATE NOCASE ASC",
+    "feedback": "feedback IS NULL, feedback DESC, created_at DESC, id DESC",
 }
 
 
@@ -67,6 +72,18 @@ def _stat_bytes(filepath: str | None) -> int | None:
 def _with_size(track: dict) -> dict:
     """Swap the internal `filepath` for the derived `library_bytes` the UI shows."""
     track["library_bytes"] = _stat_bytes(track.pop("filepath", None))
+    return track
+
+
+def _shape(track: dict) -> dict:
+    """Response shape for a track row: derive `library_bytes` and decode the JSON-array columns."""
+    track = _with_size(track)
+    for col in _JSON_ARRAY_COLUMNS:
+        if col in track:
+            try:
+                track[col] = json.loads(track[col]) if track[col] else []
+            except (json.JSONDecodeError, TypeError):
+                track[col] = []
     return track
 
 
@@ -95,6 +112,12 @@ class EnqueueRequest(BaseModel):
 class TrimRequest(BaseModel):
     trim_start_sec: float
     trim_end_sec: float
+
+
+class FeedbackRequest(BaseModel):
+    feedback: int | None = None        # -1 down / 1 up / 2 banger / null clears the rating
+    reason_tags: list[str] = []
+    notes: str | None = None
 
 
 class PromptRequest(BaseModel):
@@ -214,6 +237,9 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         bpm_min: float | None = None,
         bpm_max: float | None = None,
         q: str | None = None,
+        feedback: int | None = None,
+        source_kind: str | None = None,
+        hide_downvoted: bool = False,
         order: str = "created_desc",
         limit: int = Query(500, ge=1, le=5000),
         offset: int = Query(0, ge=0),
@@ -232,6 +258,15 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
             where.append("(artist LIKE ? OR title LIKE ? OR raw_title LIKE ?)")
             like = f"%{q}%"
             params += [like, like, like]
+        if feedback is not None:
+            where.append("feedback = ?")
+            params.append(feedback)
+        if source_kind:
+            where.append("source_kind = ?")
+            params.append(source_kind)
+        if hide_downvoted:
+            # NULL-safe: keeps unrated (NULL) and any non-downvote; only feedback = -1 is hidden.
+            where.append("feedback IS NOT -1")
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         order_sql = _ORDER_BY.get(order, _ORDER_BY["created_desc"])
 
@@ -242,7 +277,7 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
             f"SELECT {cols} FROM tracks{clause} ORDER BY {order_sql} LIMIT ? OFFSET ?",
             (*params, limit, offset),
         ).fetchall()
-        return {"tracks": [_with_size(dict(r)) for r in rows], "total": total}
+        return {"tracks": [_shape(dict(r)) for r in rows], "total": total}
 
     @app.get("/api/tracks/{track_id}")
     def get_track(track_id: int):
@@ -252,7 +287,33 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail=f"no track with id {track_id}")
-        return _with_size(dict(row))
+        return _shape(dict(row))
+
+    @app.post("/api/tracks/{track_id}/feedback")
+    def set_feedback_endpoint(track_id: int, req: FeedbackRequest):
+        """Record the user's rating + reason chips + notes (the R1 recommendation signal).
+
+        Library-only metadata: it does **not** bump `updated_at`, so an upvote never forces a
+        device re-bake (the baked audio is unchanged). A downvote still evicts the track at the
+        next sync — `sync.select_tracks` excludes `feedback = -1` from the device set outright,
+        independent of staleness. Reason tags persist as a JSON array; an empty list / blank note
+        is stored as NULL so "unrated" and "rated with no chips" stay distinguishable downstream.
+        """
+        if req.feedback is not None and req.feedback not in (-1, 1, 2):
+            raise HTTPException(status_code=400, detail="feedback must be -1, 1, 2, or null")
+        notes = (req.notes or "").strip() or None   # blank / whitespace-only → NULL
+        conn = db.conn()
+        cur = conn.execute(
+            "UPDATE tracks SET feedback = ?, reason_tags = ?, notes = ? WHERE id = ?",
+            (req.feedback,
+             json.dumps(req.reason_tags) if req.reason_tags else None,
+             notes, track_id),
+        )
+        conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail=f"no track with id {track_id}")
+        return {"id": track_id, "feedback": req.feedback,
+                "reason_tags": req.reason_tags, "notes": notes}
 
     @app.delete("/api/tracks/{track_id}")
     def delete_track(track_id: int):

@@ -40,6 +40,7 @@
         </select>
         <input id="f-bpm-min" type="number" placeholder="BPM min" min="0">
         <input id="f-bpm-max" type="number" placeholder="BPM max" min="0">
+        <label class="check"><input id="f-hide-down" type="checkbox" checked> hide downvoted</label>
         <button id="f-apply">Apply</button>
         <span id="lib-count" class="muted"></span>
         <span class="spacer"></span>
@@ -137,6 +138,17 @@
             <button id="trim-save">Save trim</button>
             <button id="edit-cancel" class="secondary">Close</button>
             <span id="trim-err" class="err"></span>
+          </div>
+
+          <div class="fb-edit">
+            <p class="muted">Feedback <span class="muted">— a downvote drops the track from the player at the next sync.</span></p>
+            <div id="edit-fb" class="fb-rate"></div>
+            <div id="edit-chips" class="chips"></div>
+            <textarea id="edit-notes" rows="2" placeholder="notes (optional)…"></textarea>
+            <div>
+              <button id="fb-save">Save feedback</button>
+              <span id="fb-status" class="muted"></span>
+            </div>
           </div>
         </div>
       </div>

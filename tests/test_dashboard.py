@@ -117,6 +117,53 @@ def test_track_detail_and_404(client):
     assert client.get("/api/tracks/999999").status_code == 404
 
 
+# ---- R1 feedback: capture + filter ------------------------------------------
+
+
+def test_feedback_roundtrip_persists_rating_chips_notes(client):
+    tid = _insert(client.db, youtube_id="feedbackaaa")
+    resp = client.post(f"/api/tracks/{tid}/feedback",
+                       json={"feedback": 2, "reason_tags": ["great_highs"], "notes": "  the drop  "})
+    assert resp.status_code == 200
+
+    detail = client.get(f"/api/tracks/{tid}").json()
+    assert detail["feedback"] == 2
+    assert detail["reason_tags"] == ["great_highs"]    # JSON-array column decoded back to a list
+    assert detail["notes"] == "the drop"               # trimmed server-side
+
+
+def test_feedback_clears_to_null_and_drops_empty_tags(client):
+    tid = _insert(client.db, youtube_id="feedbackbbb")
+    client.post(f"/api/tracks/{tid}/feedback", json={"feedback": 1, "reason_tags": ["too_poppy"]})
+    # An empty rating + empty chips/notes round-trips to NULLs (unrated and rated-no-chips differ).
+    client.post(f"/api/tracks/{tid}/feedback", json={"feedback": None, "reason_tags": [], "notes": ""})
+    detail = client.get(f"/api/tracks/{tid}").json()
+    assert detail["feedback"] is None
+    assert detail["reason_tags"] == []
+    assert detail["notes"] is None
+
+
+def test_feedback_rejects_bad_rating_and_unknown_id(client):
+    tid = _insert(client.db, youtube_id="feedbackccc")
+    assert client.post(f"/api/tracks/{tid}/feedback", json={"feedback": 5}).status_code == 400
+    assert client.post("/api/tracks/999999/feedback", json={"feedback": 1}).status_code == 404
+
+
+def test_tracks_filter_by_feedback_and_hide_downvoted(client):
+    _insert(client.db, youtube_id="unratedaaaa")
+    up = _insert(client.db, youtube_id="upvotedbbbb")
+    down = _insert(client.db, youtube_id="downvotcccc")
+    client.post(f"/api/tracks/{up}/feedback", json={"feedback": 1})
+    client.post(f"/api/tracks/{down}/feedback", json={"feedback": -1})
+
+    bangers = client.get("/api/tracks", params={"feedback": 1}).json()
+    assert {t["youtube_id"] for t in bangers["tracks"]} == {"upvotedbbbb"}
+
+    # hide_downvoted keeps unrated + non-downvoted, drops only feedback = -1 (NULL-safe).
+    shown = client.get("/api/tracks", params={"hide_downvoted": True}).json()
+    assert {t["youtube_id"] for t in shown["tracks"]} == {"unratedaaaa", "upvotedbbbb"}
+
+
 def test_tracks_report_library_bytes(client, tmp_path):
     real = tmp_path / "lib" / "real.opus"
     real.parent.mkdir(parents=True, exist_ok=True)

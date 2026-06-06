@@ -169,8 +169,9 @@ def test_enqueue_endpoint_and_health(cfg):
 
 
 def test_init_migrates_pre_channel_db(tmp_path):
-    """An existing DB created before the `channel` column gains it on init() (idempotent ALTER),
-    without disturbing existing rows — the frozen-spine forward-migration path."""
+    """An existing DB created before later columns gains them on init() (idempotent ALTERs),
+    without disturbing existing rows — the frozen-spine forward-migration path. Covers both the
+    Phase 2 `channel` column and the R1 recommendation-engine columns added in one pass."""
     import sqlite3
     from cadence.db import Database
 
@@ -188,10 +189,14 @@ def test_init_migrates_pre_channel_db(tmp_path):
     con.close()
 
     db = Database(db_path)
-    db.init()                                   # should ALTER in `channel`
+    db.init()                                   # should ALTER in `channel` + the R1 columns
     cols = {r["name"] for r in db.conn().execute("PRAGMA table_info(tracks)")}
-    assert "channel" in cols
-    row = db.conn().execute("SELECT channel FROM tracks WHERE youtube_id='oldvid12345'").fetchone()
-    assert row["channel"] is None               # existing row preserved, new column NULL
+    assert {"channel", "feedback", "reason_tags", "notes", "source_kind", "play_count"} <= cols
+    row = db.conn().execute(
+        "SELECT channel, feedback, source_kind, play_count FROM tracks "
+        "WHERE youtube_id='oldvid12345'").fetchone()
+    assert row["channel"] is None and row["feedback"] is None   # existing row preserved, NULL
+    assert row["source_kind"] == "manual"        # NOT NULL DEFAULT backfilled on the existing row
+    assert row["play_count"] == 0
 
     db.init()                                   # idempotent — second run must not raise

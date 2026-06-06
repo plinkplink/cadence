@@ -43,6 +43,22 @@ CREATE TABLE IF NOT EXISTS tracks (
     error_msg       TEXT,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL,
+    -- R1 recommendation-engine signal (additive; the §6 spine above is untouched). `feedback` is
+    -- the user's rating, `source_kind` tags provenance so downvotes/auditions stay off the device,
+    -- and the rest are forward room for R2–R4 (characterization, candidate ranking) added in one
+    -- migration pass so later phases only ever *populate* these, never re-migrate.
+    feedback          INTEGER,                          -- -1 down / 1 up / 2 banger / NULL unrated
+    reason_tags       TEXT,                             -- JSON array of quick chips
+    notes             TEXT,                             -- free-text user notes
+    genre             TEXT,
+    subgenre          TEXT,
+    mood              TEXT,
+    lastfm_tags       TEXT,                             -- JSON array of crowd tags
+    source_kind       TEXT NOT NULL DEFAULT 'manual',   -- manual | playlist | audition
+    discovered_via    TEXT,                             -- provenance, e.g. lastfm:similar:Noisia
+    candidate_score   REAL,
+    preview_start_sec REAL,
+    play_count        INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (playlist_id) REFERENCES playlists(id)
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_status ON tracks(status);
@@ -106,8 +122,28 @@ class Database:
         self._migrate(conn)
         conn.commit()
 
-    @staticmethod
-    def _migrate(conn: sqlite3.Connection) -> None:
+    # Columns added to `tracks` after a DB was first created, in apply order. Each value is the
+    # column definition appended to `ALTER TABLE tracks ADD COLUMN`. SQLite backfills existing
+    # rows with the column's default (NULL when none), so every entry is non-destructive.
+    _ADDED_COLUMNS = {
+        "channel": "TEXT",                              # Phase 2 — uploader artist hint/fallback
+        # R1 recommendation engine (mirror the spine block in SCHEMA above).
+        "feedback": "INTEGER",
+        "reason_tags": "TEXT",
+        "notes": "TEXT",
+        "genre": "TEXT",
+        "subgenre": "TEXT",
+        "mood": "TEXT",
+        "lastfm_tags": "TEXT",
+        "source_kind": "TEXT NOT NULL DEFAULT 'manual'",
+        "discovered_via": "TEXT",
+        "candidate_score": "REAL",
+        "preview_start_sec": "REAL",
+        "play_count": "INTEGER NOT NULL DEFAULT 0",
+    }
+
+    @classmethod
+    def _migrate(cls, conn: sqlite3.Connection) -> None:
         """Add columns introduced after a DB was first created.
 
         The §6 spine is frozen — features may not *reshape* it — but a strictly-additive
@@ -116,8 +152,9 @@ class Database:
         with a guarded `ALTER TABLE ... ADD COLUMN` (the one alteration SQLite does cheaply).
         """
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(tracks)")}
-        if "channel" not in cols:
-            conn.execute("ALTER TABLE tracks ADD COLUMN channel TEXT")
+        for name, ddl in cls._ADDED_COLUMNS.items():
+            if name not in cols:
+                conn.execute(f"ALTER TABLE tracks ADD COLUMN {name} {ddl}")
 
 
 def get_setting(conn: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
