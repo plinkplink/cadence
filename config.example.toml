@@ -23,6 +23,14 @@ base_url      = "http://192.168.50.142:11434/v1"  # Ollama on WSL2 over LAN (Pha
 model         = "qwen3:30b-a3b"  # must be `ollama pull`-ed; needs JSON structured-output support
 gateway_token = ""          # optional; only if you front Ollama with an auth proxy
 
+[lastfm]
+# Last.fm read API (R2 characterization → crowd `lastfm_tags`). The API key is a SECRET and is
+# NOT set here — put it in a gitignored `.env` at the project root as `LASTFM_API_KEY=...`
+# (get one at https://www.last.fm/api/account/create). The pass runs only when a key is present.
+enabled  = true
+num_tags = 8                # top-N crowd tags to keep per track
+# base_url = "https://ws.audioscrobbler.com/2.0/"   # override only if proxying
+
 [bpm]
 default_band = [165, 175]  # running cadence target (Phase 2)
 # Playlist-builder band presets (R5). Each is a stride→BPM zone from the discovery plan's Part A1.

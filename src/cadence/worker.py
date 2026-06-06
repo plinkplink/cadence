@@ -23,16 +23,17 @@ can substitute deterministic fakes.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Callable
 
-from . import art, dedup, librarian, pipeline
+from . import art, dedup, lastfm, librarian, pipeline
 from .config import Config
 from .db import Database, get_setting
-from .librarian import TagSet
+from .librarian import Characterization, TagSet
 
 # settings key holding the dashboard-editable librarian system prompt (see db.settings table).
 LIBRARIAN_PROMPT_KEY = "librarian_system_prompt"
@@ -60,6 +61,8 @@ class Worker:
         detect_silence: Callable[..., tuple[float, float]] = pipeline.detect_silence_trim,
         clean_tags: Callable[..., TagSet] = librarian.clean_tags,
         write_tags: Callable[..., None] = librarian.write_tags,
+        characterize: Callable[..., Characterization] = librarian.characterize,
+        lastfm_tags: Callable[..., list[str]] = lastfm.top_tags,
         fetch_art: Callable[..., bytes | None] = art.fetch_art,
         embed_art: Callable[..., None] = art.embed_art,
         sleep: Callable[[float], None] = time.sleep,
@@ -73,6 +76,8 @@ class Worker:
         self._detect_silence = detect_silence
         self._clean_tags = clean_tags
         self._write_tags = write_tags
+        self._characterize = characterize
+        self._lastfm_tags = lastfm_tags
         self._fetch_art = fetch_art
         self._embed_art = embed_art
         self._sleep = sleep
@@ -317,7 +322,70 @@ class Worker:
                 self._set(track_id, error_msg=f"art: {e}")
                 log.warning("track %s art embedding failed: %s", track_id, e)
 
+        # R2 characterize: LLM infers genre/subgenre/mood and distills the user's notes into
+        # reason_tags. Needs clean tags (artist/title feed the prompt). `chars_done` flips on a
+        # successful pass OR a deterministic validation failure (terminal, like clean_tags) so it
+        # never loops. A note added later via the feedback endpoint resets chars_done=0, so the
+        # distilled chips pick up new notes on a subsequent pass.
+        if tags_ok and not is_duplicate and not row["chars_done"]:
+            try:
+                chars = self._characterize(
+                    row["raw_title"], self.cfg,
+                    artist=artist, title=title,
+                    channel=row["channel"], notes=row["notes"],
+                )
+            except librarian.TagValidationError as e:
+                # Deterministic: the model can't characterize this. Mark done with nulls rather
+                # than re-asking every idle pass (mirrors the clean_tags fallback).
+                chars = Characterization()
+                log.info("track %s: uncharacterizable (%s); marking done", track_id, e)
+            except PipelineError as e:  # transient (transport/shape) — retry on a later pass
+                chars = None
+                self._set(track_id, error_msg=f"characterize: {e}")
+                log.warning("track %s characterize failed (will retry): %s", track_id, e)
+            if chars is not None:
+                merged = self._merge_reason_tags(row["reason_tags"], chars.reason_tags)
+                self._set(
+                    track_id,
+                    genre=chars.genre, subgenre=chars.subgenre, mood=chars.mood,
+                    reason_tags=json.dumps(merged) if merged else None,
+                    chars_done=1,
+                )
+                log.info("track %s characterized: genre=%s subgenre=%s mood=%s (+%d chips)",
+                         track_id, chars.genre, chars.subgenre, chars.mood, len(chars.reason_tags))
+                progress = True
+
+        # R2 Last.fm: crowd tags for the cleaned artist. Only runs when a key is configured
+        # (cfg.lastfm.active). lastfm_done flips only on a non-empty result, so a transient miss
+        # retries on a later idle pass (self-healing, like album art).
+        if tags_ok and not is_duplicate and self.cfg.lastfm.active and not row["lastfm_done"]:
+            tags = self._lastfm_tags(artist, self.cfg)
+            if tags:
+                self._set(track_id, lastfm_tags=json.dumps(tags), lastfm_done=1)
+                log.info("track %s Last.fm tags: %s", track_id, ", ".join(tags))
+                progress = True
+            else:
+                log.info("track %s: no Last.fm tags this pass; will retry", track_id)
+
         return progress
+
+    @staticmethod
+    def _merge_reason_tags(existing_json: str | None, distilled: list[str]) -> list[str]:
+        """Union the user's clicked chips (stored JSON) with the LLM-distilled ones, order-stable.
+
+        User chips come first and are never dropped; distilled chips are appended if new. Returns
+        a plain list (the caller re-encodes to JSON), [] when both are empty."""
+        out: list[str] = []
+        try:
+            for chip in json.loads(existing_json) if existing_json else []:
+                if chip not in out:
+                    out.append(chip)
+        except (ValueError, TypeError):
+            pass  # corrupt JSON — treat as no existing chips rather than crash the pass
+        for chip in distilled:
+            if chip not in out:
+                out.append(chip)
+        return out
 
     # ---- db helpers ---------------------------------------------------------
 
@@ -338,14 +406,23 @@ class Worker:
         ).fetchone()
 
     def _claim_enrichable(self):
-        """Oldest ready track still missing any enrichment (loudness/BPM/tags/art/dedup)."""
+        """Oldest ready track still missing any enrichment (loudness/BPM/tags/art/dedup/R2).
+
+        The Last.fm clause is only added when a key is configured — a keyless install never
+        selects a track for a pass that would no-op (and adding a key later naturally backfills
+        old tracks, since the predicate then starts matching their `lastfm_done = 0`)."""
+        pending = [
+            "loudness_done = 0", "bpm IS NULL", "tags_cleaned = 0", "art_done = 0",
+            "fingerprint IS NULL", "trim_start_sec IS NULL", "chars_done = 0",
+        ]
+        if self.cfg.lastfm.active:
+            pending.append("lastfm_done = 0")
         conn = self.db.conn()
         return conn.execute(
             "SELECT id, youtube_id, filepath, raw_title, channel, artist, title, duration_sec, "
-            "loudness_done, bpm, tags_cleaned, art_done, fingerprint, trim_start_sec FROM tracks "
-            "WHERE status = 'ready' "
-            "AND (loudness_done = 0 OR bpm IS NULL OR tags_cleaned = 0 "
-            "     OR art_done = 0 OR fingerprint IS NULL OR trim_start_sec IS NULL) "
+            "loudness_done, bpm, tags_cleaned, art_done, fingerprint, trim_start_sec, "
+            "notes, reason_tags, chars_done, lastfm_done FROM tracks "
+            "WHERE status = 'ready' AND (" + " OR ".join(pending) + ") "
             "ORDER BY id LIMIT 1"
         ).fetchone()
 

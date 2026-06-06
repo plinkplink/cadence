@@ -16,9 +16,20 @@ from pathlib import Path
 import mutagen
 import pytest
 
+import dataclasses
+import json
+
 from cadence import art, dedup, pipeline
 from cadence.enqueue import enqueue
-from cadence.librarian import LLMError, TagSet, TagValidationError, clean_tags, write_tags
+from cadence.librarian import (
+    Characterization,
+    LLMError,
+    TagSet,
+    TagValidationError,
+    characterize,
+    clean_tags,
+    write_tags,
+)
 from cadence.pipeline import DownloadResult
 from cadence.worker import Worker
 
@@ -52,9 +63,27 @@ def _fake_clean_tags(raw_title, cfg, channel=None, system_prompt=None):
     return CLEAN
 
 
+# R2 stand-ins: characterization infers attributes + distills notes; Last.fm returns crowd tags.
+def _fake_characterize(raw_title, cfg, *, artist=None, title=None, channel=None, notes=None,
+                       system_prompt=None):
+    # Distill a chip only when there are notes (the real prompt's contract).
+    return Characterization(genre="pop", subgenre="synthpop", mood="upbeat",
+                            reason_tags=["great_highs"] if notes else [])
+
+
+def _fake_lastfm(artist, cfg):
+    return ["pop", "80s", "dance"]
+
+
+def _active_lastfm(cfg) -> "type(cfg)":
+    """A copy of cfg with the Last.fm pass active (key present), for the populate-tags tests."""
+    return dataclasses.replace(cfg, lastfm=dataclasses.replace(cfg.lastfm, api_key="k", enabled=True))
+
+
 def _worker(db, cfg, fixture_audio, *, clean_tags_fn=_fake_clean_tags,
-            fetch_art_fn=_fake_fetch_art, channel: str | None = None) -> Worker:
-    """A worker with real DSP seams but mocked (offline) network: LLM librarian + art fetch."""
+            fetch_art_fn=_fake_fetch_art, characterize_fn=_fake_characterize,
+            lastfm_fn=_fake_lastfm, channel: str | None = None) -> Worker:
+    """A worker with real DSP seams but mocked (offline) network: LLM librarian + art + Last.fm."""
     return Worker(
         db, cfg,
         download=_fake_download(fixture_audio, channel=channel),
@@ -63,6 +92,8 @@ def _worker(db, cfg, fixture_audio, *, clean_tags_fn=_fake_clean_tags,
         detect_bpm=pipeline.detect_bpm,
         clean_tags=clean_tags_fn,
         write_tags=write_tags,
+        characterize=characterize_fn,
+        lastfm_tags=lastfm_fn,
         fetch_art=fetch_art_fn,
         embed_art=art.embed_art,
         sleep=lambda _s: None,
@@ -100,6 +131,13 @@ def test_enrichment_drives_ready_track_to_fully_enriched(db, cfg, fixture_audio)
     # album art embedded + dedup key recorded (the deferred Phase 2 features)
     assert row["art_done"] == 1
     assert row["fingerprint"]  # normalized artist+title key
+    # R2 characterization populated the descriptive attributes + its done-flag
+    assert row["genre"] == "pop"
+    assert row["subgenre"] == "synthpop"
+    assert row["mood"] == "upbeat"
+    assert row["chars_done"] == 1
+    # no notes on this track → no distilled chips (reason_tags untouched / NULL)
+    assert row["reason_tags"] is None
 
     # ...and embedded in the file on disk
     audio = mutagen.File(row["filepath"], easy=True)
@@ -186,6 +224,139 @@ def test_successful_clean_does_not_leak_channel(db, cfg, fixture_audio):
     row = db.conn().execute("SELECT artist FROM tracks WHERE youtube_id = ?",
                             ("dQw4w9WgXcQ",)).fetchone()
     assert row["artist"] == "Rick Astley"           # CLEAN.artist, not the channel
+
+
+# ---- R2 characterization + Last.fm enrichment -------------------------------
+
+def test_lastfm_tags_populate_when_active(db, cfg, fixture_audio):
+    """With a key configured (cfg.lastfm.active), the worker stores the crowd tags + flag."""
+    active = _active_lastfm(cfg)
+    worker = _worker(db, active, fixture_audio)
+    enqueue(db, RICK)
+    _drain(worker)
+
+    row = db.conn().execute("SELECT lastfm_tags, lastfm_done FROM tracks "
+                            "WHERE youtube_id = ?", ("dQw4w9WgXcQ",)).fetchone()
+    assert json.loads(row["lastfm_tags"]) == ["pop", "80s", "dance"]
+    assert row["lastfm_done"] == 1
+
+
+def test_lastfm_skipped_when_inactive(db, cfg, fixture_audio):
+    """No key (default test cfg) → the pass never runs and never wedges the enrich queue:
+    lastfm_done stays 0, lastfm_tags NULL, and the track still settles (the dynamic predicate
+    omits the lastfm clause, so it isn't re-selected forever for a no-op pass)."""
+    worker = _worker(db, cfg, fixture_audio)
+    enqueue(db, RICK)
+    _drain(worker)
+
+    row = db.conn().execute("SELECT lastfm_tags, lastfm_done FROM tracks "
+                            "WHERE youtube_id = ?", ("dQw4w9WgXcQ",)).fetchone()
+    assert row["lastfm_tags"] is None
+    assert row["lastfm_done"] == 0
+    assert worker._claim_enrichable() is None      # not wedged
+    assert worker.process_one() is False
+
+
+def test_lastfm_empty_result_retries_next_pass(db, cfg, fixture_audio):
+    """An empty Last.fm result (transient miss) must leave lastfm_done=0 to retry later."""
+    active = _active_lastfm(cfg)
+    worker = _worker(db, active, fixture_audio, lastfm_fn=lambda artist, cfg: [])
+    enqueue(db, RICK)
+    _drain(worker)
+
+    row = db.conn().execute("SELECT lastfm_done FROM tracks WHERE youtube_id = ?",
+                            ("dQw4w9WgXcQ",)).fetchone()
+    assert row["lastfm_done"] == 0                  # not marked done → a later pass re-fetches
+
+
+def test_notes_distill_unions_into_reason_tags(db, cfg, fixture_audio):
+    """Adding notes (what the feedback endpoint does: set chips + notes, reset chars_done) makes
+    the worker re-characterize and UNION the distilled chips with the user's chips — never dropping
+    the user's."""
+    worker = _worker(db, cfg, fixture_audio)
+    result = enqueue(db, RICK)
+    _drain(worker)   # first pass: no notes → no distilled chips
+
+    # Mimic POST /feedback with a note + a user chip, which resets chars_done.
+    db.conn().execute(
+        "UPDATE tracks SET reason_tags = ?, notes = ?, chars_done = 0 WHERE id = ?",
+        (json.dumps(["too_poppy"]), "loved the breakdown", result["id"]),
+    )
+    db.conn().commit()
+    _drain(worker)
+
+    row = db.conn().execute("SELECT reason_tags, chars_done FROM tracks WHERE id = ?",
+                            (result["id"],)).fetchone()
+    assert row["chars_done"] == 1
+    # user chip preserved + the distilled chip appended (order-stable union)
+    assert json.loads(row["reason_tags"]) == ["too_poppy", "great_highs"]
+
+
+def _uncharacterizable(raw_title, cfg, *, artist=None, title=None, channel=None, notes=None,
+                       system_prompt=None):
+    raise TagValidationError("model returned junk after retries")
+
+
+def test_uncharacterizable_marks_done_with_nulls_and_settles(db, cfg, fixture_audio):
+    """A deterministic characterization failure must mark the track done (nulls), not loop the LLM."""
+    worker = _worker(db, cfg, fixture_audio, characterize_fn=_uncharacterizable)
+    result = enqueue(db, RICK)
+    _drain(worker)
+
+    row = db.conn().execute("SELECT genre, mood, chars_done FROM tracks WHERE id = ?",
+                            (result["id"],)).fetchone()
+    assert row["genre"] is None and row["mood"] is None
+    assert row["chars_done"] == 1                   # give-up recorded as done, not retried
+    assert worker._claim_enrichable() is None
+    assert worker.process_one() is False
+
+
+def test_characterize_unfixable_does_not_block_lastfm(db, cfg, fixture_audio):
+    """Fault isolation across the two R2 processors: a dead characterizer still lets Last.fm run."""
+    active = _active_lastfm(cfg)
+    worker = _worker(db, active, fixture_audio, characterize_fn=_uncharacterizable)
+    enqueue(db, RICK)
+    _drain(worker)
+
+    row = db.conn().execute("SELECT chars_done, lastfm_done FROM tracks "
+                            "WHERE youtube_id = ?", ("dQw4w9WgXcQ",)).fetchone()
+    assert row["chars_done"] == 1                   # terminal give-up
+    assert row["lastfm_done"] == 1                  # the other processor still completed
+
+
+def test_merge_reason_tags_unions_order_stable():
+    assert Worker._merge_reason_tags(json.dumps(["a", "b"]), ["b", "c"]) == ["a", "b", "c"]
+    assert Worker._merge_reason_tags(None, ["x"]) == ["x"]
+    assert Worker._merge_reason_tags(json.dumps(["a"]), []) == ["a"]
+    assert Worker._merge_reason_tags("not json", ["a"]) == ["a"]   # corrupt JSON tolerated
+
+
+def test_characterize_validate_retry_then_succeeds(cfg):
+    replies = iter([
+        "not json at all",
+        '{"genre":"electronic","subgenre":"drum and bass","mood":"dark","reason_tags":[]}',
+    ])
+    chars = characterize("Noisia - Stigma", cfg, chat=lambda m, c: next(replies), retries=2)
+    assert chars.genre == "electronic"
+    assert chars.subgenre == "drum and bass"
+    assert chars.reason_tags == []
+
+
+def test_characterize_distills_notes_into_chips(cfg):
+    seen = {}
+
+    def chat(messages, cfg):
+        seen["user"] = messages[-1]["content"]
+        return '{"genre":"electronic","subgenre":null,"mood":"dark","reason_tags":["great_highs"]}'
+
+    chars = characterize("raw", cfg, chat=chat, notes="amazing high frequencies")
+    assert chars.reason_tags == ["great_highs"]
+    assert "amazing high frequencies" in seen["user"]   # the notes actually reached the prompt
+
+
+def test_characterize_raises_tag_validation_error_after_exhausting_retries(cfg):
+    with pytest.raises(TagValidationError):
+        characterize("raw", cfg, chat=lambda m, c: "never valid", retries=2)
 
 
 # ---- LLM librarian: structured-output validate-and-retry (never regex) ------

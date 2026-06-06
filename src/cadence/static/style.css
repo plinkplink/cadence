@@ -162,6 +162,11 @@ button.icon:hover { color: var(--fg); background: var(--panel-2); }
 .chip:hover { color: var(--fg); }
 .chip.on { background: #1f3a4a; color: #9ad2ff; border-color: var(--accent); }
 #fb-save { margin-top: 12px; }
+/* R2 read-only attribute line in the editor (genre · subgenre · mood + Last.fm crowd tags). */
+.attrs { margin: -6px 0 10px; font-size: 12px; }
+.lf-tags { display: inline-flex; flex-wrap: wrap; gap: 4px; vertical-align: middle; }
+.lf-tag { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+  padding: 1px 7px; font-size: 11px; }
 
 /* Combined editor modal */
 .edit-box { position: relative; min-width: 560px; max-width: 90vw; }

@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from cadence import pipeline
 from cadence.app import create_app
 from cadence.enqueue import enqueue, extract_youtube_id
-from cadence.librarian import TagSet
+from cadence.librarian import Characterization, TagSet
 from cadence.pipeline import DownloadResult, PipelineError
 from cadence.worker import Worker
 
@@ -29,6 +29,7 @@ _FAKE_ENRICH = dict(
     detect_bpm=lambda path: 120.0,
     clean_tags=lambda raw_title, cfg, channel=None, system_prompt=None: TagSet(artist="A", title="T"),
     write_tags=lambda path, tags: None,
+    characterize=lambda raw_title, cfg, **kw: Characterization(),
 )
 
 RICK = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"

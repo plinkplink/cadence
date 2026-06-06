@@ -59,6 +59,10 @@ CREATE TABLE IF NOT EXISTS tracks (
     candidate_score   REAL,
     preview_start_sec REAL,
     play_count        INTEGER NOT NULL DEFAULT 0,
+    -- R2 idle-enrichment done-flags (mirror loudness_done/art_done): the LLM characterization
+    -- pass and the Last.fm crowd-tag fetch each run once per track, keyed off these.
+    chars_done        INTEGER NOT NULL DEFAULT 0,
+    lastfm_done       INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (playlist_id) REFERENCES playlists(id)
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_status ON tracks(status);
@@ -140,6 +144,9 @@ class Database:
         "candidate_score": "REAL",
         "preview_start_sec": "REAL",
         "play_count": "INTEGER NOT NULL DEFAULT 0",
+        # R2 idle-enrichment done-flags (characterization + Last.fm).
+        "chars_done": "INTEGER NOT NULL DEFAULT 0",
+        "lastfm_done": "INTEGER NOT NULL DEFAULT 0",
     }
 
     @classmethod

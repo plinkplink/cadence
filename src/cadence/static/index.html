@@ -34,6 +34,7 @@
         </select>
         <input id="f-bpm-min" type="number" placeholder="BPM min" min="0">
         <input id="f-bpm-max" type="number" placeholder="BPM max" min="0">
+        <input id="f-genre" type="search" placeholder="genre…">
         <label class="check"><input id="f-hide-down" type="checkbox" checked> hide downvoted</label>
         <button id="f-apply">Apply</button>
         <span id="lib-count" class="muted"></span>
@@ -109,6 +110,7 @@
     <div class="modal-box edit-box">
       <button id="edit-cancel" class="modal-x" title="Close" aria-label="Close">×</button>
       <h3 id="edit-track">Edit track</h3>
+      <p id="edit-attrs" class="muted attrs"></p>
       <div class="edit-grid">
         <div class="edit-cover">
           <img id="edit-art" alt="cover" src="" title="click to enlarge">

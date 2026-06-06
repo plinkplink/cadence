@@ -89,10 +89,12 @@ async function loadLibrary() {
   const status = $('#f-status').value;
   const bmin = $('#f-bpm-min').value;
   const bmax = $('#f-bpm-max').value;
+  const genre = $('#f-genre').value.trim();
   if (q) params.set('q', q);
   if (status) params.set('status', status);
   if (bmin) params.set('bpm_min', bmin);
   if (bmax) params.set('bpm_max', bmax);
+  if (genre) params.set('genre', genre);
   if ($('#f-hide-down').checked) params.set('hide_downvoted', '1');
   try {
     const data = await api(`/api/tracks?${params}`);
@@ -222,6 +224,7 @@ $$('#lib-table thead th[data-sort]').forEach((th) => th.addEventListener('click'
 $('#f-apply').addEventListener('click', loadLibrary);
 $('#f-hide-down').addEventListener('change', loadLibrary);
 $('#f-q').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadLibrary(); });
+$('#f-genre').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadLibrary(); });
 
 async function loadStorage() {
   try {
@@ -244,6 +247,15 @@ $('#lightbox').addEventListener('click', () => $('#lightbox').classList.add('hid
 // --- combined editor: cover + audio + trim ----------------------------------
 
 let editId = null;
+// R2 worker-derived attributes, read-only: "genre · subgenre · mood" + Last.fm crowd tags.
+function attrLine(t) {
+  const desc = [t.genre, t.subgenre, t.mood].filter(Boolean).map(esc).join(' · ');
+  const lf = Array.isArray(t.lastfm_tags) && t.lastfm_tags.length
+    ? `<span class="lf-tags">${t.lastfm_tags.map((x) => `<span class="lf-tag">${esc(x)}</span>`).join('')}</span>` : '';
+  if (!desc && !lf) return '<span class="muted">not characterized yet</span>';
+  return [desc, lf].filter(Boolean).join(' &nbsp;·&nbsp; ');
+}
+
 let editFb = { feedback: null, reason_tags: [] };
 async function openEdit(id) {
   editId = id;
@@ -252,6 +264,7 @@ async function openEdit(id) {
   try {
     const t = await api(`/api/tracks/${id}`);
     $('#edit-track').textContent = `${t.artist || ''} — ${t.title || t.raw_title || ''}`;
+    $('#edit-attrs').innerHTML = attrLine(t);
     $('#edit-art').onerror = () => { $('#edit-art').classList.add('no-art'); };
     $('#edit-art').classList.remove('no-art');
     $('#edit-art').src = `${artUrl(id)}?t=${Date.now()}`;

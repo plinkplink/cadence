@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from cadence import art, pipeline
 from cadence.app import create_app
 from cadence.enqueue import enqueue
-from cadence.librarian import TagSet, write_tags
+from cadence.librarian import Characterization, TagSet, write_tags
 from cadence.pipeline import DownloadResult
 from cadence.worker import Worker
 
@@ -70,6 +70,7 @@ def _worker(db, cfg, fixture_audio) -> Worker:
         detect_silence=pipeline.detect_silence_trim,
         clean_tags=lambda raw_title, cfg, channel=None, system_prompt=None: CLEAN,
         write_tags=write_tags,
+        characterize=lambda raw_title, cfg, **kw: Characterization(),
         fetch_art=lambda *a, **k: FAKE_ART,
         embed_art=art.embed_art,
         sleep=lambda _s: None,

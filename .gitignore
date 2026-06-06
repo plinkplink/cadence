@@ -8,6 +8,8 @@ __pycache__/
 # Cadence runtime state (derived / irreplaceable — backed up separately, never committed)
 /var/
 config.toml
+# secrets (Last.fm API key etc.) — loaded by config.py, never committed
+.env
 *.db
 *.db-wal
 *.db-shm

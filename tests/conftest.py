@@ -39,6 +39,10 @@ backoff_base_s = 5
 base_url = "http://localhost:11434/v1"
 model    = "qwen2.5:7b"
 
+[lastfm]
+api_key = ""          # off by default — keeps tests isolated from a real project-root .env
+enabled = false
+
 [bpm]
 default_band = [165, 175]
 
