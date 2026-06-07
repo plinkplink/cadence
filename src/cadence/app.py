@@ -93,6 +93,26 @@ def _shape(track: dict) -> dict:
     return track
 
 
+def _attach_score_why(conn, tracks: list[dict]) -> None:
+    """Attach the derived `score_why` line to any scored row, in place (R4b).
+
+    Read-only, like `library_bytes`; never stored. The live taste profile is loaded once and
+    only when at least one row carries a non-null `candidate_score` (an audition the worker has
+    enriched + ranked) — a manual/promoted track with a null score gets nothing.
+    """
+    if not any(t.get("candidate_score") is not None for t in tracks):
+        return
+    profile = taste.load_profile(conn)
+    for t in tracks:
+        if t.get("candidate_score") is not None:
+            t["score_why"] = discover.explain(
+                tags=(t.get("lastfm_tags") or []) + [t.get("subgenre"), t.get("genre"),
+                                                      t.get("mood")],
+                artist=t.get("artist"),
+                profile=profile,
+            )
+
+
 def _remove_archive_line(archive: Path, youtube_id: str) -> None:
     """Drop a video's `--download-archive` line so a hard-deleted track can be re-fetched.
 
@@ -254,6 +274,7 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         subgenre: str | None = None,
         mood: str | None = None,
         hide_downvoted: bool = False,
+        exclude_auditions: bool = False,
         order: str | None = None,
         limit: int = Query(500, ge=1, le=5000),
         offset: int = Query(0, ge=0),
@@ -286,6 +307,11 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         if hide_downvoted:
             # NULL-safe: keeps unrated (NULL) and any non-downvote; only feedback = -1 is hidden.
             where.append("feedback IS NOT -1")
+        if exclude_auditions:
+            # The Library view hides discovery candidates — they live in the Audition tab only.
+            # NULL-safe: a manual track (NULL or 'manual' source_kind) stays; promoted auditions
+            # (flipped to 'manual' on an up/🔥 rating) reappear in the Library automatically.
+            where.append("(source_kind IS NULL OR source_kind != 'audition')")
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         # R4b: the audition tab ranks by taste score unless the caller asked for another order.
         if order is None:
@@ -299,30 +325,24 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
             f"SELECT {cols} FROM tracks{clause} ORDER BY {order_sql} LIMIT ? OFFSET ?",
             (*params, limit, offset),
         ).fetchall()
-        # R4b: attach a derived "why" line to scored (audition) rows from the live taste profile —
-        # read-only, like library_bytes; never stored. Loaded once per request, only when needed.
+        # R4b: attach a derived "why" line to scored (audition) rows from the live taste profile.
         shaped = [_shape(dict(r)) for r in rows]
-        if any(t.get("candidate_score") is not None for t in shaped):
-            profile = taste.load_profile(conn)
-            for t in shaped:
-                if t.get("candidate_score") is not None:
-                    t["score_why"] = discover.explain(
-                        tags=(t.get("lastfm_tags") or []) + [t.get("subgenre"), t.get("genre"),
-                                                              t.get("mood")],
-                        artist=t.get("artist"),
-                        profile=profile,
-                    )
+        _attach_score_why(conn, shaped)
         return {"tracks": shaped, "total": total}
 
     @app.get("/api/tracks/{track_id}")
     def get_track(track_id: int):
         cols = ", ".join(_TRACK_COLUMNS + ("filepath",))
-        row = db.conn().execute(
+        conn = db.conn()
+        row = conn.execute(
             f"SELECT {cols} FROM tracks WHERE id = ?", (track_id,)
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail=f"no track with id {track_id}")
-        return _shape(dict(row))
+        # The editor modal's "why this track" panel needs the same derived score_why the list shows.
+        shaped = _shape(dict(row))
+        _attach_score_why(conn, [shaped])
+        return shaped
 
     @app.post("/api/tracks/{track_id}/feedback")
     def set_feedback_endpoint(track_id: int, req: FeedbackRequest):
@@ -357,7 +377,9 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         promote = row["source_kind"] == "audition" and req.feedback in (1, 2)
         # Re-distill only when there are notes to distill (re-running an empty distill is wasteful).
         chars_reset = ", chars_done = 0" if notes else ""
-        promo_sql = ", source_kind = 'manual'" if promote else ""
+        # Promotion also nulls the candidate_score: a kept track joins the Library, where a stale
+        # audition rank is meaningless (and would otherwise still draw a "why this track" panel).
+        promo_sql = ", source_kind = 'manual', candidate_score = NULL" if promote else ""
         conn.execute(
             f"UPDATE tracks SET feedback = ?, reason_tags = ?, notes = ?{chars_reset}{promo_sql} "
             "WHERE id = ?",
@@ -394,6 +416,15 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         result = discover.refill_auditions(db, cfg)
         worker.notify()
         return result.as_dict()
+
+    @app.get("/api/discover/pending")
+    def discover_pending():
+        """Count of unrated auditions awaiting a verdict — backs the Audition nav-tab badge.
+
+        Cheap COUNT(*) (the worker's same low-water gauge), so the dashboard can show the badge
+        on app start without loading the whole audition list.
+        """
+        return {"count": discover.count_unrated_auditions(db)}
 
     @app.post("/api/tracks/{track_id}/tags")
     def set_tags_endpoint(track_id: int, req: TagsRequest):

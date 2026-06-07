@@ -91,13 +91,13 @@ async function loadLibrary() {
   const bmin = $('#f-bpm-min').value;
   const bmax = $('#f-bpm-max').value;
   const genre = $('#f-genre').value.trim();
-  const source = $('#f-source').value;
   if (q) params.set('q', q);
   if (status) params.set('status', status);
   if (bmin) params.set('bpm_min', bmin);
   if (bmax) params.set('bpm_max', bmax);
   if (genre) params.set('genre', genre);
-  if (source) params.set('source_kind', source);
+  // Auditions live in the Audition tab only — never mixed into the Library.
+  params.set('exclude_auditions', '1');
   if ($('#f-hide-down').checked) params.set('hide_downvoted', '1');
   try {
     const data = await api(`/api/tracks?${params}`);
@@ -132,20 +132,11 @@ function renderLibrary() {
   viewMode === 'list' ? renderList() : renderGrid();
 }
 
-// An "audition" pill for the unified Library views: a discovery candidate (source_kind='audition')
-// stays off the device until an up/🔥 rating promotes it to 'manual', so it's visually distinct
-// from a manual add that simply hasn't been rated yet. Title hints at its discovery provenance.
-function srcBadge(t) {
-  if (t.source_kind !== 'audition') return '';
-  const why = t.discovered_via ? provenance(t.discovered_via) : 'discovered candidate';
-  return ` <span class="src-badge" title="${esc(why)} — off-device until you rate it up">🎧 audition</span>`;
-}
-
 function renderList() {
   $('#lib-table tbody').innerHTML = sortedTracks().map((t) => `
     <tr data-id="${t.id}">
       <td>${esc(t.artist || t.channel || '')}</td>
-      <td>${esc(t.title || t.raw_title || '')}${srcBadge(t)}</td>
+      <td>${esc(t.title || t.raw_title || '')}</td>
       <td class="num">${fmt1(t.bpm)}</td>
       <td class="num">${fmt1(t.loudness_lufs)}</td>
       <td class="num">${fmtDur(t.duration_sec)}</td>
@@ -167,7 +158,7 @@ function renderGrid() {
     <div class="track-card" data-id="${t.id}">
       <div class="cover" style="background-image:url('${artUrl(t.id)}')"></div>
       <div class="meta">
-        <div class="t" title="${esc(t.title || '')}">${esc(t.title || t.raw_title || '')}${srcBadge(t)}</div>
+        <div class="t" title="${esc(t.title || '')}">${esc(t.title || t.raw_title || '')}</div>
         <div class="a muted" title="${esc(t.artist || '')}">${esc(t.artist || t.channel || '')}</div>
         <div class="facts muted">${fmt1(t.bpm)} bpm · ${fmtDur(t.duration_sec)} · ${fmtMB(t.library_bytes)}</div>
         <div class="card-fb">${feedbackButtons(t)}</div>
@@ -235,7 +226,6 @@ $$('#lib-table thead th[data-sort]').forEach((th) => th.addEventListener('click'
 }));
 $('#f-apply').addEventListener('click', loadLibrary);
 $('#f-hide-down').addEventListener('change', loadLibrary);
-$('#f-source').addEventListener('change', loadLibrary);
 $('#f-q').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadLibrary(); });
 $('#f-genre').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadLibrary(); });
 
@@ -321,19 +311,41 @@ function attrLine(t) {
   return [desc, lf].filter(Boolean).join(' &nbsp;·&nbsp; ');
 }
 
+// "Why this track" panel (R4b): the recommender's case for a ranked audition — score, the seed it
+// came from (provenance), and the one-line reasoning. Its own block, the seam to grow later into a
+// verbose reranker / chat over a music-understanding model. Empty (hidden) when the track is unscored.
+function renderWhyPanel(t) {
+  const panel = $('#edit-why');
+  if (t.candidate_score == null) { panel.classList.add('hidden'); panel.innerHTML = ''; return; }
+  const s = Number(t.candidate_score);
+  const cls = s > 0 ? 'score-pos' : s < 0 ? 'score-neg' : '';
+  const prov = t.discovered_via ? provenance(t.discovered_via) : 'discovered candidate';
+  const reason = t.score_why ? `<div class="why-reason">${esc(t.score_why)}</div>` : '';
+  panel.innerHTML =
+    `<div class="why-head">Why this audition` +
+    `<span class="why-score ${cls}">★ ${s.toFixed(2)}</span></div>` +
+    `<div class="why-prov muted">discovered ${prov}</div>` + reason;
+  panel.classList.remove('hidden');
+}
+
 let editFb = { feedback: null, reason_tags: [] };
+let editIsAudition = false;   // audition context: feedback save refreshes the queue + closes
 async function openEdit(id) {
   editId = id;
   $('#trim-err').textContent = '';
   $('#fb-status').textContent = '';
   try {
     const t = await api(`/api/tracks/${id}`);
+    editIsAudition = t.source_kind === 'audition';
     renderTitle(t);
     $('#edit-attrs').innerHTML = attrLine(t);
+    renderWhyPanel(t);
     $('#edit-art').onerror = () => { $('#edit-art').classList.add('no-art'); };
     $('#edit-art').classList.remove('no-art');
     $('#edit-art').src = `${artUrl(id)}?t=${Date.now()}`;
     $('#edit-audio').src = `/api/tracks/${id}/audio`;
+    // Trim editor is for device-export tracks only — an audition isn't on the device yet.
+    $('#trim-editor').classList.toggle('hidden', editIsAudition);
     $('#trim-start').value = Number(t.trim_start_sec ?? 0).toFixed(2);
     $('#trim-end').value = Number(t.trim_end_sec ?? (t.duration_sec ?? 0)).toFixed(2);
     $('#trim-dur').textContent = `duration: ${fmtDur(t.duration_sec)} (${fmt1(t.duration_sec)}s)`;
@@ -364,7 +376,7 @@ function renderEditFb() {
 
 $('#fb-save').addEventListener('click', async () => {
   try {
-    await api(`/api/tracks/${editId}/feedback`, {
+    const res = await api(`/api/tracks/${editId}/feedback`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -374,8 +386,17 @@ $('#fb-save').addEventListener('click', async () => {
       }),
     });
     $('#fb-status').textContent = 'saved';
-    toast('feedback saved');
-    loadLibrary();
+    if (editIsAudition) {
+      // A promote (👍/🔥) or drop (👎) settles the verdict — the card leaves the queue, so refresh
+      // the audition list + its badge and close (a promoted track now shows up in the Library).
+      toast(res && res.promoted ? 'kept — added to your library, syncs to the player' : 'feedback saved');
+      closeEdit();
+      loadAuditions();
+      updateAuditionBadge();
+    } else {
+      toast('feedback saved');
+      loadLibrary();
+    }
   } catch (e) { $('#fb-status').textContent = e.message; }
 });
 
@@ -460,28 +481,28 @@ function scoreLine(t) {
 
 function renderAuditions() {
   $('#aud-empty').classList.toggle('hidden', audTracks.length > 0);
-  $('#aud-grid').innerHTML = audTracks.map((t) => {
-    const start = Number(t.preview_start_sec || 0);
-    const frag = start > 0 ? `#t=${start.toFixed(2)}` : '';   // media fragment: play from the drop
-    return `
+  // Play from 0:00 and let the user scrub — no media fragment to the detected drop anymore.
+  $('#aud-grid').innerHTML = audTracks.map((t) => `
     <div class="track-card aud-card" data-id="${t.id}">
       <div class="cover" style="background-image:url('${artUrl(t.id)}')"></div>
       <div class="meta">
         <div class="t" title="${esc(t.title || '')}">${esc(t.title || t.raw_title || '')}</div>
         <div class="a muted" title="${esc(t.artist || '')}">${esc(t.artist || t.channel || '')}</div>
-        <div class="facts muted">${fmt1(t.bpm)} bpm · ${fmtDur(t.duration_sec)}${start > 0 ? ` · drop @ ${fmtDur(start)}` : ''}</div>
+        <div class="facts muted">${fmt1(t.bpm)} bpm · ${fmtDur(t.duration_sec)}</div>
         <div class="prov muted">${provenance(t.discovered_via)}</div>
         ${scoreLine(t)}
-        <audio class="aud-audio" controls preload="none" src="/api/tracks/${t.id}/audio${frag}"></audio>
+        <audio class="aud-audio" controls preload="none" src="/api/tracks/${t.id}/audio"></audio>
         <div class="card-fb">${feedbackButtons(t)}</div>
       </div>
-    </div>`;
-  }).join('');
-  // Wire only the feedback buttons — an audition card has no editor (the body click is inert).
+    </div>`).join('');
+  // The card body opens the full editor modal (player + why + feedback + delete); the inline
+  // player + thumbs stay for quick triage, so both stop propagation to not also open the modal.
   $$('#aud-grid [data-fb]').forEach((b) => b.addEventListener('click', (e) => {
     e.stopPropagation();
     auditionFeedback(b.closest('.fb').dataset.id, Number(b.dataset.fb));
   }));
+  $$('#aud-grid .aud-audio').forEach((a) => a.addEventListener('click', (e) => e.stopPropagation()));
+  $$('#aud-grid .aud-card').forEach((card) => card.addEventListener('click', () => openEdit(card.dataset.id)));
 }
 
 async function auditionFeedback(id, value) {
@@ -497,7 +518,19 @@ async function auditionFeedback(id, value) {
     else if (next === -1) toast('dropped');
     else toast(next == null ? 'rating cleared' : 'saved');
     loadAuditions();   // promoted/dropped cards leave the queue on reload
+    updateAuditionBadge();
   } catch (e) { toast(`feedback: ${e.message}`, true); }
+}
+
+// The unrated-audition count on the nav tab — a nudge to triage the queue. Updated on app start
+// and after a refill / rating (the only things that change it). Hidden at zero.
+async function updateAuditionBadge() {
+  try {
+    const { count } = await api('/api/discover/pending');
+    const badge = $('#aud-badge');
+    badge.textContent = count > 0 ? count : '';
+    badge.classList.toggle('hidden', count === 0);
+  } catch (e) { /* non-critical */ }
 }
 
 $('#aud-refill').addEventListener('click', async () => {
@@ -507,6 +540,7 @@ $('#aud-refill').addEventListener('click', async () => {
     const r = await api('/api/discover/refill', { method: 'POST' });
     toast(`refill: +${r.enqueued} new (${r.candidates} candidates from ${r.seeds} artists + ${r.tag_seeds} tags)`);
     loadAuditions();
+    updateAuditionBadge();
   } catch (e) { toast(`refill: ${e.message}`, true); }
   finally { btn.disabled = false; btn.textContent = '↻ Refill audition queue'; }
 });
@@ -657,4 +691,5 @@ $('#sync-now').addEventListener('click', async () => {
 
 loadLibrary();                  // Library is the landing tab now
 loadQueue();
+updateAuditionBadge();          // show the pending-audition nudge on the nav tab from the start
 setInterval(loadQueue, 4000);
