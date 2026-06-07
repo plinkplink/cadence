@@ -10,16 +10,23 @@ the standing contracts/gotchas that still bite, and open deferred work. Compress
 ## NOW / NEXT — ListenBrainz candidate source (R4 core is DONE)
 
 **R4b shipped — the core recommendation engine is complete** (R1→R5→R2→R3→R3-followup→R4a→**R4b**).
-Suite **180 pass / 5 smoke deselected**. Branch `recommender-r4b-ranking` off `main` (R4a tip
-`5adc2ec`), **open as PR #27** — which bundles three things from this session: (1) R4b ranking,
-(2) an audition badge + source filter in the Library view, (3) the audition artist/title **seeding
-fix** (see the new §11 seeding contract below). The two R-phase axes are now both live: **sources**
-surface candidates (similar + tag round-robin in `discover.py`), **R4 ranks/filters** them by
-taste. New sources still just drop into the #22 round-robin and get ranked for free — keep that
-source-agnostic contract.
+Suite **180 pass / 5 smoke deselected**. The two R-phase axes are now both live: **sources** surface
+candidates (similar + tag round-robin in `discover.py`), **R4 ranks/filters** them by taste. New
+sources still just drop into the #22 round-robin and get ranked for free — keep that source-agnostic
+contract.
+
+**⚠️ PR #27 merged only its FIRST commit (a split-merge mishap).** The session produced three
+commits on `recommender-r4b-ranking`: (1) R4b ranking `9155d85`, (2) audition badge + source filter
+`39e3cf2`, (3) the artist/title **seeding fix** `2d4a1bc`. PR #27's merge commit (`d9599a1`) has
+`9155d85` as its second parent — so **only R4b ranking reached `main` and got deployed**; the badge
+and the seeding fix did NOT. **PR #28** re-lands `39e3cf2` + `2d4a1bc` (+ this passdown fix) off the
+same branch (which still exists at origin @ `412fbe6`, exactly those commits ahead of `main`).
+**The seeding fix is the actual fix for the "— —" empty-artist bug — it is NOT live until #28 merges
+and the service is restarted.**
 
 **▶ RECOMMENDED NEXT-SESSION PLAN (agreed with the user):**
-1. **Merge PR #27**, then `sudo systemctl restart cadence` (user-run) to deploy all three pieces.
+1. **Merge PR #28**, then `sudo systemctl restart cadence` (user-run) to deploy the badge + seeding
+   fix. (R4b ranking is already merged+deployed via #27.)
 2. **Let R4b rank against the real library for a while** — verify the Audition tab orders sensibly
    and the seeding fix produces clean canonical names on fresh refills before adding more sources.
    (User is manually re-cleaning the few pre-seeding auditions that got channel-as-artist names —
@@ -58,15 +65,14 @@ artist, bpm, ctx)` is the pure, testable core.
 **Signal volume (checked 2026-06-06):** live DB has **52 rated tracks** (11 👍 / 12 🔥 / 29 👎) over
 242 total — enough for ranking to bite.
 
-**⚠️ Deploy still pending (R4a + everything in PR #27):** the running service predates R4a, R4b,
-the audition badge/filter, and the seeding fix. Needs `sudo systemctl restart cadence` (the agent
-can't — sudoers only allows the sync oneshot; the user must run it). It's both code *and* static
-assets (the badge/filter/why-line); the §6 `no-cache` middleware forces the browser to revalidate,
-so a hard-refresh shouldn't be needed, but check there first if the UI looks stale.
-**Manual post-deploy smoke:** after restart, hit `POST /api/settings/taste-profile/rebuild` then
-load the Audition tab and confirm cards show a `★ score` + "why" line ranked high-to-low (the
-"live profile→score" check; scoring itself is covered offline by `tests/test_ranking.py`), and that
-fresh refills seed clean canonical artist/title (no "— —" empties).
+**Deploy status:** R4a + R4b ranking are **merged (#26/#27) and deployed** — the live service runs
+them. **Still NOT deployed (waiting on PR #28 + restart):** the audition badge/filter and the
+seeding fix. The #28 deploy is both code *and* static assets (the badge/filter/why-line); the §6
+`no-cache` middleware forces the browser to revalidate, so a hard-refresh shouldn't be needed, but
+check there first if the UI looks stale. **Manual post-#28 smoke:** confirm the Audition cards show
+the `🎧 audition` badge in the Library view, and that fresh refills seed clean canonical
+artist/title (no "— —" empties — the bug #28 fixes). The R4b `★ score` + "why" line ranking is
+already live (covered offline by `tests/test_ranking.py`).
 
 ---
 
