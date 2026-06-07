@@ -146,15 +146,15 @@ button.icon:hover { color: var(--fg); background: var(--panel-2); }
 .track-card .meta .a { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .track-card .meta .facts { font-size: 11px; margin-top: 4px; }
 
-/* "audition" pill in the unified Library views (R4b): a discovery candidate, off-device until rated. */
-.src-badge {
-  display: inline-block; font-size: 10px; font-weight: 600; line-height: 1;
-  padding: 2px 6px; border-radius: 9px; white-space: nowrap; vertical-align: middle;
-  color: #cdb4f0; background: rgba(150, 110, 220, 0.18); border: 1px solid rgba(150, 110, 220, 0.4);
+/* Unrated-audition count on the Audition nav tab (a triage nudge). */
+.nav-badge {
+  display: inline-block; margin-left: 6px; min-width: 16px; padding: 0 5px;
+  font-size: 11px; font-weight: 700; line-height: 16px; text-align: center;
+  border-radius: 8px; color: #06243a; background: var(--accent); vertical-align: middle;
 }
 
-/* Audition cards (R3): a preview player + provenance, no editor on click. */
-.aud-card { cursor: default; }
+/* Audition cards (R3): a preview player + provenance; the body click opens the editor modal. */
+.aud-card { cursor: pointer; }
 .aud-card .prov { font-size: 11px; font-style: italic; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* R4b taste-ranking score + "why" line. */
 .aud-card .score { font-size: 11px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -180,6 +180,18 @@ button.icon:hover { color: var(--fg); background: var(--panel-2); }
 #fb-save { margin-top: 12px; }
 /* R2 read-only attribute line in the editor (genre · subgenre · mood + Last.fm crowd tags). */
 .attrs { margin: -6px 0 10px; font-size: 12px; }
+
+/* "Why this track" panel in the editor (R4b): the recommender's case for a ranked audition. */
+.edit-why {
+  margin: 0 0 14px; padding: 10px 12px; border-radius: 6px;
+  background: var(--panel-2); border: 1px solid var(--border);
+}
+.edit-why .why-head { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.edit-why .why-score { font-size: 13px; color: var(--muted); }
+.edit-why .why-score.score-pos { color: #6cc070; }
+.edit-why .why-score.score-neg { color: #c06c6c; }
+.edit-why .why-prov { font-size: 12px; font-style: italic; margin-top: 3px; }
+.edit-why .why-reason { font-size: 12px; margin-top: 6px; line-height: 1.5; }
 .lf-tags { display: inline-flex; flex-wrap: wrap; gap: 4px; vertical-align: middle; }
 .lf-tag { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
   padding: 1px 7px; font-size: 11px; }

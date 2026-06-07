@@ -11,7 +11,7 @@
     <h1>Cadence</h1>
     <nav id="tabs">
       <button data-tab="library" class="active">Library</button>
-      <button data-tab="audition">Audition</button>
+      <button data-tab="audition">Audition<span id="aud-badge" class="nav-badge hidden"></span></button>
       <button data-tab="playlist">Playlist builder</button>
       <button data-tab="settings">Settings</button>
     </nav>
@@ -36,11 +36,6 @@
         <input id="f-bpm-min" type="number" placeholder="BPM min" min="0">
         <input id="f-bpm-max" type="number" placeholder="BPM max" min="0">
         <input id="f-genre" type="search" placeholder="genre…">
-        <select id="f-source" title="Filter by where a track came from">
-          <option value="">all sources</option>
-          <option value="manual">library (manual)</option>
-          <option value="audition">auditions</option>
-        </select>
         <label class="check"><input id="f-hide-down" type="checkbox" checked> hide downvoted</label>
         <button id="f-apply">Apply</button>
         <span id="lib-count" class="muted"></span>
@@ -78,7 +73,7 @@
         <button id="aud-refill" title="Pull fresh candidates from your liked artists (Last.fm → YouTube)">↻ Refill audition queue</button>
         <span id="aud-count" class="muted"></span>
         <span class="spacer"></span>
-        <span class="muted">Preview starts at the drop. 👍/🔥 keeps it (joins your library &amp; syncs); 👎 drops it.</span>
+        <span class="muted">Click a card for the full player &amp; why. 👍/🔥 keeps it (joins your library &amp; syncs); 👎 drops it.</span>
       </div>
       <div id="aud-grid" class="grid"></div>
       <p id="aud-empty" class="muted hidden">No auditions waiting. Rate a few tracks 👍/🔥 in your library, then hit <b>Refill</b> to pull similar artists.</p>
@@ -139,6 +134,9 @@
       <button id="edit-cancel" class="modal-x" title="Close" aria-label="Close">×</button>
       <h3 id="edit-track">Edit track</h3>
       <p id="edit-attrs" class="muted attrs"></p>
+      <!-- "Why this track" panel (R4b): shown only for ranked auditions (candidate_score non-null).
+           Its own block so it can grow later into a verbose reranker / chat over a music model. -->
+      <div id="edit-why" class="edit-why hidden"></div>
       <div class="edit-grid">
         <div class="edit-cover">
           <img id="edit-art" alt="cover" src="" title="click to enlarge">
@@ -148,23 +146,27 @@
         </div>
         <div class="edit-controls">
           <audio id="edit-audio" controls preload="none"></audio>
-          <p class="muted">Listen, then snap the trim to the player position.</p>
-          <label>start (s)
-            <span>
-              <input id="trim-start" type="number" step="0.01" min="0">
-              <button id="trim-start-here" class="secondary" title="set to player position">⤓ here</button>
-            </span>
-          </label>
-          <label>end (s)
-            <span>
-              <input id="trim-end" type="number" step="0.01" min="0">
-              <button id="trim-end-here" class="secondary" title="set to player position">⤓ here</button>
-            </span>
-          </label>
-          <p id="trim-dur" class="muted"></p>
-          <div>
-            <button id="trim-save">Save trim</button>
-            <span id="trim-err" class="err"></span>
+          <!-- Trim editor: Library/manual tracks only. Hidden for auditions (off-device until
+               promoted) — it cuts a long intro/silence from the *device* export, not the library. -->
+          <div id="trim-editor">
+            <p class="muted">Listen, then snap the trim to the player position.</p>
+            <label>start (s)
+              <span>
+                <input id="trim-start" type="number" step="0.01" min="0">
+                <button id="trim-start-here" class="secondary" title="set to player position">⤓ here</button>
+              </span>
+            </label>
+            <label>end (s)
+              <span>
+                <input id="trim-end" type="number" step="0.01" min="0">
+                <button id="trim-end-here" class="secondary" title="set to player position">⤓ here</button>
+              </span>
+            </label>
+            <p id="trim-dur" class="muted"></p>
+            <div>
+              <button id="trim-save">Save trim</button>
+              <span id="trim-err" class="err"></span>
+            </div>
           </div>
 
           <div class="fb-edit">

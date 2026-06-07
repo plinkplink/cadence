@@ -520,6 +520,45 @@ def test_manual_track_is_not_demoted_by_feedback(client):
     assert body["promoted"] is False and body["source_kind"] == "manual"
 
 
+def test_exclude_auditions_hides_discovery_candidates_from_the_library(client):
+    # The Library view passes exclude_auditions=1 so discovery candidates live only in the Audition
+    # tab. The default (column DEFAULT 'manual') and an explicit 'manual' both stay; the IS NULL
+    # arm of the filter is defensive (source_kind is NOT NULL in the schema).
+    _insert(client.db, youtube_id="manualdef11")                       # source_kind defaults to 'manual'
+    _insert(client.db, youtube_id="manualset22", source_kind="manual")
+    _insert(client.db, youtube_id="auditional3", source_kind="audition")
+
+    lib = client.get("/api/tracks", params={"exclude_auditions": True}).json()
+    kinds = {t["youtube_id"]: t["source_kind"] for t in lib["tracks"]}
+    assert "auditional3" not in kinds
+    assert {"manualdef11", "manualset22"} <= set(kinds)
+    # Without the flag, the audition row is included (the Audition tab's own query path).
+    allt = client.get("/api/tracks").json()
+    assert any(t["youtube_id"] == "auditional3" for t in allt["tracks"])
+
+
+def test_promotion_nulls_candidate_score(client):
+    # A kept audition joins the Library, where its stale audition rank is meaningless — promotion
+    # nulls candidate_score so no "why this track" panel is drawn for it.
+    tid = _insert(client.db, youtube_id="scoredaud11", source_kind="audition", candidate_score=1.5)
+    body = client.post(f"/api/tracks/{tid}/feedback", json={"feedback": 1}).json()
+    assert body["promoted"] is True
+    detail = client.get(f"/api/tracks/{tid}").json()
+    assert detail["candidate_score"] is None
+
+
+def test_discover_pending_counts_unrated_auditions(client):
+    # Backs the Audition nav-tab badge: unrated, live auditions only.
+    _insert(client.db, youtube_id="pendingaud1", source_kind="audition")                       # counts
+    _insert(client.db, youtube_id="pendingaud2", source_kind="audition", status="queued")       # counts
+    rated = _insert(client.db, youtube_id="pendingaud3", source_kind="audition")
+    client.post(f"/api/tracks/{rated}/feedback", json={"feedback": -1})                          # rated → out
+    _insert(client.db, youtube_id="pendingaud4", source_kind="audition", status="error")         # dead → out
+    _insert(client.db, youtube_id="pendingman5", source_kind="manual")                           # not an audition
+
+    assert client.get("/api/discover/pending").json() == {"count": 2}
+
+
 # ---- librarian system prompt -------------------------------------------------
 
 
