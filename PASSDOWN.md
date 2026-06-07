@@ -9,30 +9,18 @@ the standing contracts/gotchas that still bite, and open deferred work. Compress
 
 ## NOW / NEXT — ListenBrainz candidate source (R4 core is DONE)
 
-**R4b shipped — the core recommendation engine is complete** (R1→R5→R2→R3→R3-followup→R4a→**R4b**).
-Suite **180 pass / 5 smoke deselected**. The two R-phase axes are now both live: **sources** surface
-candidates (similar + tag round-robin in `discover.py`), **R4 ranks/filters** them by taste. New
-sources still just drop into the #22 round-robin and get ranked for free — keep that source-agnostic
-contract.
+**R4b shipped + deployed — the core recommendation engine is complete**
+(R1→R5→R2→R3→R3-followup→R4a→**R4b**). Suite **180 pass / 5 smoke deselected**. Everything from the
+R4b session is now merged to `main` and **live** (PR #27 R4b ranking + PR #28 audition badge/filter
++ the artist/title seeding fix; the split-merge that initially stranded #28's commits is resolved).
+The two R-phase axes are both live: **sources** surface candidates (similar + tag round-robin in
+`discover.py`), **R4 ranks/filters** them by taste. New sources still just drop into the #22
+round-robin and get ranked for free — keep that source-agnostic contract.
 
-**⚠️ PR #27 merged only its FIRST commit (a split-merge mishap).** The session produced three
-commits on `recommender-r4b-ranking`: (1) R4b ranking `9155d85`, (2) audition badge + source filter
-`39e3cf2`, (3) the artist/title **seeding fix** `2d4a1bc`. PR #27's merge commit (`d9599a1`) has
-`9155d85` as its second parent — so **only R4b ranking reached `main` and got deployed**; the badge
-and the seeding fix did NOT. **PR #28** re-lands `39e3cf2` + `2d4a1bc` (+ this passdown fix) off the
-same branch (which still exists at origin @ `412fbe6`, exactly those commits ahead of `main`).
-**The seeding fix is the actual fix for the "— —" empty-artist bug — it is NOT live until #28 merges
-and the service is restarted.**
-
-**▶ RECOMMENDED NEXT-SESSION PLAN (agreed with the user):**
-1. **Merge PR #28**, then `sudo systemctl restart cadence` (user-run) to deploy the badge + seeding
-   fix. (R4b ranking is already merged+deployed via #27.)
-2. **Let R4b rank against the real library for a while** — verify the Audition tab orders sensibly
-   and the seeding fix produces clean canonical names on fresh refills before adding more sources.
-   (User is manually re-cleaning the few pre-seeding auditions that got channel-as-artist names —
-   no backfill code needed.)
-3. **Then build the ListenBrainz candidate source** as the next branch+PR — it's the piece that
-   makes the ranking machinery earn its keep by widening the candidate funnel.
+**▶ NEXT SESSION = ListenBrainz candidate source** (agreed with the user). Soak first if useful —
+let R4b rank the real library a bit and confirm fresh refills seed clean canonical names — then:
+build the **ListenBrainz** generator (details just below). User is manually re-cleaning the handful
+of pre-seeding auditions that got channel-as-artist names — no backfill code needed.
 
 **Next chunk = candidate-source diversification → ListenBrainz** (the planned post-R4 chunk — see
 Deferred for the full decision). It's a new `discover.py` generator yielding `(artist, title,
@@ -65,14 +53,11 @@ artist, bpm, ctx)` is the pure, testable core.
 **Signal volume (checked 2026-06-06):** live DB has **52 rated tracks** (11 👍 / 12 🔥 / 29 👎) over
 242 total — enough for ranking to bite.
 
-**Deploy status:** R4a + R4b ranking are **merged (#26/#27) and deployed** — the live service runs
-them. **Still NOT deployed (waiting on PR #28 + restart):** the audition badge/filter and the
-seeding fix. The #28 deploy is both code *and* static assets (the badge/filter/why-line); the §6
-`no-cache` middleware forces the browser to revalidate, so a hard-refresh shouldn't be needed, but
-check there first if the UI looks stale. **Manual post-#28 smoke:** confirm the Audition cards show
-the `🎧 audition` badge in the Library view, and that fresh refills seed clean canonical
-artist/title (no "— —" empties — the bug #28 fixes). The R4b `★ score` + "why" line ranking is
-already live (covered offline by `tests/test_ranking.py`).
+**Deploy status:** R4a + R4b ranking + the audition badge/filter + the seeding fix are all
+**merged (#26/#27/#28) and deployed** — the live service runs them as of the 2026-06-06 restart.
+Nothing R-phase is pending deploy. (Reminder for future static-asset changes: the §6 `no-cache`
+middleware forces browser revalidation, so a hard-refresh shouldn't be needed if the UI looks
+stale — check that middleware first.)
 
 ---
 
