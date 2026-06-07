@@ -7,7 +7,7 @@ the standing contracts/gotchas that still bite, and open deferred work. Compress
 
 ---
 
-## NOW / NEXT — ListenBrainz candidate source (R4 core is DONE)
+## NOW / NEXT — UI/UX batch, then ListenBrainz (R4 core is DONE)
 
 **R4b shipped + deployed — the core recommendation engine is complete**
 (R1→R5→R2→R3→R3-followup→R4a→**R4b**). Suite **180 pass / 5 smoke deselected**. Everything from the
@@ -17,10 +17,56 @@ The two R-phase axes are both live: **sources** surface candidates (similar + ta
 `discover.py`), **R4 ranks/filters** them by taste. New sources still just drop into the #22
 round-robin and get ranked for free — keep that source-agnostic contract.
 
-**▶ NEXT SESSION = ListenBrainz candidate source** (agreed with the user). Soak first if useful —
-let R4b rank the real library a bit and confirm fresh refills seed clean canonical names — then:
-build the **ListenBrainz** generator (details just below). User is manually re-cleaning the handful
-of pre-seeding auditions that got channel-as-artist names — no backfill code needed.
+**▶ NEXT SESSION = a UI/UX batch FIRST, then ListenBrainz** (agreed with the user 2026-06-07 — they
+want to live with the recommender for a few days and polish the UX before adding a source). The four
+changes below are **UI-layer only, zero engine risk**. Design decisions are locked (user picked all
+the recommended options); this is ready to build. ListenBrainz (further below) comes after.
+
+**UI/UX batch — locked design (build before ListenBrainz):**
+
+1. **Auditions out of the main Library — show them ONLY in the Audition tab.** The mixed-in
+   auditions are cluttery/confusing. *Server:* add an `exclude_auditions: bool=False` param to
+   `GET /api/tracks` → `(source_kind IS NULL OR source_kind != 'audition')`; the Library calls it,
+   the Audition tab still uses `source_kind=audition`. *Client:* `loadLibrary` always sends
+   `exclude_auditions=1`. **Retire the PR #28 stopgaps now made redundant in the Library:** the
+   `🎧 audition` badge (`srcBadge` + `.src-badge` CSS) and the `#f-source` select + its listener.
+   Keep the server-side `source_kind` filter param (the Audition tab + future sources use it).
+   Promoted auditions (upvote → `source_kind='manual'`) appear in the Library automatically.
+   *(Optional tidy: null `candidate_score` on promotion so a kept track stops carrying a stale
+   score — list_tracks still attaches `score_why` to any row with a non-null score.)*
+
+2. **Unify the cards on the EXISTING editor modal (shared by both tabs).** The `#edit-modal`
+   already IS ~90% of the "combined card": cover (+replace/lightbox), a full `<audio controls>`
+   player (natively scrubbable + volume), artist/title edit, feedback (thumbs + reason chips +
+   `#edit-notes`), trim editor, delete. *Plan:* make an **audition card body click open `openEdit`**
+   (today it's inert; keep the card's quick inline player + thumbs + score/why for triage, and keep
+   `stopPropagation` on the card's feedback buttons). Add a **"why this track" panel** to the modal
+   (shown when `candidate_score` is non-null): the numeric score, the **seed = provenance**
+   (`discovered_via` → "via #neurofunk" / "via Noisia"), and the **reasoning = `score_why`** line.
+   Build that panel as its own extensible block — it's the seam the user wants to grow later into a
+   verbose reranker + optional chat over a music-understanding model (MOSS-Music-style); **explicitly
+   out of scope now**, just leave it room. After a promote/drop from the modal in the audition
+   context, refresh the audition list + close. (Native `<audio controls>` already gives volume +
+   scrub, so "missing volume/scrub" was really "auditions never had the modal.")
+
+3. **Drop the auto "preview from the drop"; KEEP the manual trim editor for Library tracks.** Stop
+   seeking the audition player to `preview_start_sec` (remove the `#t=` media-fragment) — play from
+   0:00 and let the user scrub. **Hide the trim editor in the modal for auditions** (off-device until
+   promoted); keep it for Library/manual tracks (it cuts a long intro/silence from the *device*
+   export — different purpose, still valuable for the runner). The `detect_drop` worker pass +
+   `preview_start_sec` column become unused by the UI — leave the data as-is; the pass can be retired
+   in a later cleanup (not load-bearing once the UI stops reading it).
+
+4. **Count badge on the Audition nav tab** (nudge). Show the unrated-audition count on the tab
+   button itself, updated on app start + after refill/rating. *Suggested:* a tiny
+   `GET /api/discover/pending` returning `discover.count_unrated_auditions(db)`, or piggyback the
+   existing list `total`. (The in-tab `#aud-count` "N waiting" stays.)
+
+*Tests:* the two server bits (`exclude_auditions` filter, the count endpoint) get unit tests in the
+mocked suite; the rest is manual UI verification. Then `sudo systemctl restart cadence` to deploy.
+
+**▶ THEN = ListenBrainz candidate source.** User is manually re-cleaning the handful of pre-seeding
+auditions that got channel-as-artist names — no backfill code needed.
 
 **Next chunk = candidate-source diversification → ListenBrainz** (the planned post-R4 chunk — see
 Deferred for the full decision). It's a new `discover.py` generator yielding `(artist, title,
