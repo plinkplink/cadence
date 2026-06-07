@@ -10,16 +10,29 @@ the standing contracts/gotchas that still bite, and open deferred work. Compress
 ## NOW / NEXT — ListenBrainz candidate source (R4 core is DONE)
 
 **R4b shipped — the core recommendation engine is complete** (R1→R5→R2→R3→R3-followup→R4a→**R4b**).
-Suite **178 pass / 5 smoke deselected**. Branch `recommender-r4b-ranking` off `main` (R4a tip
-`5adc2ec`). The two R-phase axes are now both live: **sources** surface candidates (similar +
-tag round-robin in `discover.py`), **R4 ranks/filters** them by taste. New sources still just drop
-into the #22 round-robin and get ranked for free — keep that source-agnostic contract.
+Suite **180 pass / 5 smoke deselected**. Branch `recommender-r4b-ranking` off `main` (R4a tip
+`5adc2ec`), **open as PR #27** — which bundles three things from this session: (1) R4b ranking,
+(2) an audition badge + source filter in the Library view, (3) the audition artist/title **seeding
+fix** (see the new §11 seeding contract below). The two R-phase axes are now both live: **sources**
+surface candidates (similar + tag round-robin in `discover.py`), **R4 ranks/filters** them by
+taste. New sources still just drop into the #22 round-robin and get ranked for free — keep that
+source-agnostic contract.
 
-**Next = candidate-source diversification → ListenBrainz** (the planned post-R4 chunk — see
+**▶ RECOMMENDED NEXT-SESSION PLAN (agreed with the user):**
+1. **Merge PR #27**, then `sudo systemctl restart cadence` (user-run) to deploy all three pieces.
+2. **Let R4b rank against the real library for a while** — verify the Audition tab orders sensibly
+   and the seeding fix produces clean canonical names on fresh refills before adding more sources.
+   (User is manually re-cleaning the few pre-seeding auditions that got channel-as-artist names —
+   no backfill code needed.)
+3. **Then build the ListenBrainz candidate source** as the next branch+PR — it's the piece that
+   makes the ranking machinery earn its keep by widening the candidate funnel.
+
+**Next chunk = candidate-source diversification → ListenBrainz** (the planned post-R4 chunk — see
 Deferred for the full decision). It's a new `discover.py` generator yielding `(artist, title,
 "listenbrainz:…")` tuples into the existing round-robin; R4b ranks its output with zero new scoring
-code. CC0, different Cloudflare graph than Last.fm; Deezer is the fallback. YouTube/Spotify rec
-APIs are closed (dead). After that: playlist monitoring (last Phase 4 leftover, also Deferred).
+code, and `enqueue(..., artist=, title=)` seeding works for it for free. CC0, different Cloudflare
+graph than Last.fm; Deezer is the fallback. YouTube/Spotify rec APIs are closed (dead). After that:
+playlist monitoring (last Phase 4 leftover, also Deferred).
 
 **R4b — how the scorer works** (`discover.py`, for when you extend it):
 `score = Σ tag_weight(candidate tags) + artist_weight(artist) + harmonic-fit + novelty`, written to
@@ -45,11 +58,15 @@ artist, bpm, ctx)` is the pure, testable core.
 **Signal volume (checked 2026-06-06):** live DB has **52 rated tracks** (11 👍 / 12 🔥 / 29 👎) over
 242 total — enough for ranking to bite.
 
-**⚠️ Deploy still pending (R4a + R4b both):** the running service predates both. Needs `sudo
-systemctl restart cadence` (the agent can't — sudoers only allows the sync oneshot; the user must
-run it). **Manual post-deploy smoke:** after restart, hit `POST /api/settings/taste-profile/rebuild`
-then load the Audition tab and confirm cards show a `★ score` + "why" line ranked high-to-low (the
-"live profile→score" check; scoring itself is covered offline by `tests/test_ranking.py`).
+**⚠️ Deploy still pending (R4a + everything in PR #27):** the running service predates R4a, R4b,
+the audition badge/filter, and the seeding fix. Needs `sudo systemctl restart cadence` (the agent
+can't — sudoers only allows the sync oneshot; the user must run it). It's both code *and* static
+assets (the badge/filter/why-line); the §6 `no-cache` middleware forces the browser to revalidate,
+so a hard-refresh shouldn't be needed, but check there first if the UI looks stale.
+**Manual post-deploy smoke:** after restart, hit `POST /api/settings/taste-profile/rebuild` then
+load the Audition tab and confirm cards show a `★ score` + "why" line ranked high-to-low (the
+"live profile→score" check; scoring itself is covered offline by `tests/test_ranking.py`), and that
+fresh refills seed clean canonical artist/title (no "— —" empties).
 
 ---
 
