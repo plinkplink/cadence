@@ -36,6 +36,11 @@
         <input id="f-bpm-min" type="number" placeholder="BPM min" min="0">
         <input id="f-bpm-max" type="number" placeholder="BPM max" min="0">
         <input id="f-genre" type="search" placeholder="genre…">
+        <select id="f-source" title="Filter by where a track came from">
+          <option value="">all sources</option>
+          <option value="manual">library (manual)</option>
+          <option value="audition">auditions</option>
+        </select>
         <label class="check"><input id="f-hide-down" type="checkbox" checked> hide downvoted</label>
         <button id="f-apply">Apply</button>
         <span id="lib-count" class="muted"></span>

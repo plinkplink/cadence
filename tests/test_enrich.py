@@ -215,6 +215,28 @@ def test_unfixable_tags_without_channel_use_unknown_artist(db, cfg, fixture_audi
     assert row["artist"] == "Unknown Artist"
 
 
+def test_seeded_audition_skips_llm_and_uses_known_names(db, cfg, fixture_audio):
+    """A row seeded with a known artist/title (R3 discovery searched YouTube for these exact
+    Last.fm names) must use them verbatim and NEVER call the LLM clean pass — which tends to mangle
+    the bare song titles of '– Topic' auto-uploads into an empty artist. The seed is still written
+    to the file so a promoted audition exports clean ID3."""
+    def _must_not_run(raw_title, cfg, channel=None, system_prompt=None):
+        raise AssertionError("seeded row must not invoke the LLM tag-cleanup")
+
+    worker = _worker(db, cfg, fixture_audio, clean_tags_fn=_must_not_run, channel="OPENERS")
+    result = enqueue(db, RICK, source_kind="audition", discovered_via="lastfm:tag:techno",
+                     artist="Durante", title="Split Wick")
+    _drain(worker)
+
+    row = db.conn().execute("SELECT * FROM tracks WHERE id = ?", (result["id"],)).fetchone()
+    assert row["tags_cleaned"] == 1
+    assert row["artist"] == "Durante"               # the Last.fm name, not the YouTube title/channel
+    assert row["title"] == "Split Wick"
+    assert row["fingerprint"]                        # dedup still keys off the canonical names
+    audio = mutagen.File(row["filepath"], easy=True)
+    assert audio["artist"] == ["Durante"] and audio["title"] == ["Split Wick"]   # written to file
+
+
 def test_successful_clean_does_not_leak_channel(db, cfg, fixture_audio):
     """When cleanup succeeds, the cleaned artist wins — the channel hint never overrides it."""
     worker = _worker(db, cfg, fixture_audio, channel="SomeVEVOChannel")  # default fake = CLEAN

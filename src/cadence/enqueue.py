@@ -42,6 +42,8 @@ def enqueue(
     *,
     source_kind: str = "manual",
     discovered_via: str | None = None,
+    artist: str | None = None,
+    title: str | None = None,
 ) -> dict:
     """Insert a queued track for `url` (idempotent on youtube_id). Returns {id, status, youtube_id}.
 
@@ -52,6 +54,12 @@ def enqueue(
     `discovered_via` trail (e.g. `lastfm:similar:Noisia`). They're set on INSERT only — a repeat
     enqueue of an existing track (`ON CONFLICT DO NOTHING`) keeps the row's original provenance, so
     a manual track re-surfaced by discovery is never silently demoted to an audition.
+
+    `artist`/`title` **seed** the row when the caller already knows them — the discovery generator
+    searched YouTube for a specific Last.fm `(artist, title)`, so feeding them in lets the worker
+    skip its LLM title-parse (which often mangles the bare song titles of '– Topic' auto-uploads
+    into an empty artist) and use the canonical names directly. Manual enqueue leaves them null and
+    the LLM librarian derives them from the YouTube title as before.
     """
     youtube_id = extract_youtube_id(url)
     if youtube_id is None:
@@ -62,12 +70,13 @@ def enqueue(
     conn.execute(
         """
         INSERT INTO tracks
-            (youtube_id, source_url, raw_title, source_kind, discovered_via,
+            (youtube_id, source_url, raw_title, artist, title, source_kind, discovered_via,
              status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
         ON CONFLICT(youtube_id) DO NOTHING
         """,
-        (youtube_id, url, "", source_kind, discovered_via, now, now),
+        (youtube_id, url, "", (artist or "").strip() or None, (title or "").strip() or None,
+         source_kind, discovered_via, now, now),
     )
     conn.commit()
 

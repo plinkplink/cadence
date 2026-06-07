@@ -93,6 +93,24 @@ def test_refill_enqueues_auditions_from_liked_artist(db, cfg):
     assert all(r["discovered_via"] == "lastfm:similar:Noisia" for r in rows)
 
 
+def test_auditions_are_seeded_with_known_artist_and_title(db, cfg):
+    # The candidate (artist, title) we searched YouTube for is stored on the row, so the worker
+    # uses the canonical Last.fm names instead of LLM-parsing the (often bare) YouTube title.
+    _add(db, youtube_id="seed0000000", artist="Noisia", feedback=2)
+    discover.refill_auditions(
+        db, _active(cfg),
+        similar=_similar({"Noisia": ["Phace"]}),
+        top_tracks=lambda artist, cfg: ["Imho"],
+        resolve=_resolve(),
+    )
+    row = _auditions(db)[0]
+    assert row["artist"] == "Phace"
+    seeded = db.conn().execute(
+        "SELECT title FROM tracks WHERE youtube_id = ?", (row["youtube_id"],)
+    ).fetchone()
+    assert seeded["title"] == "Imho"
+
+
 def test_disabled_is_a_noop(db, cfg):
     _add(db, youtube_id="seed0000000", artist="Noisia", feedback=2)
     # discovery off (enabled defaults False) — must not enqueue or even call the seams.
