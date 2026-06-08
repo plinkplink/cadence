@@ -233,6 +233,12 @@ button.icon:hover { color: var(--fg); background: var(--panel-2); }
   border-radius: 4px; padding: 6px 10px; cursor: pointer; font-size: 13px; }
 .filebtn:hover { background: #4d4d4d; }
 
+/* Confirm dialog (our styled replacement for window.confirm) */
+.confirm-box { max-width: 440px; }
+.confirm-box h3 { margin: 0 0 10px; }
+.confirm-box p { color: var(--fg); line-height: 1.5; margin: 0 0 18px; }
+.confirm-actions { display: flex; gap: 8px; justify-content: flex-end; }
+
 /* Lightbox */
 #lightbox { cursor: zoom-out; }
 #lightbox img { max-width: 80vw; max-height: 80vh; border-radius: 8px; box-shadow: 0 8px 40px rgba(0,0,0,0.6); }
