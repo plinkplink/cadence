@@ -32,7 +32,8 @@ header {
   top: 0;
   z-index: 10;
 }
-header h1 { font-size: 18px; margin: 0; color: var(--accent); }
+header h1 { font-size: 18px; margin: 0; color: var(--accent); display: flex; align-items: center; gap: 8px; }
+.logo-mark { width: 22px; height: 22px; display: block; }
 
 nav#tabs { display: flex; gap: 4px; }
 nav#tabs button {
