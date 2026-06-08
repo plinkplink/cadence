@@ -15,6 +15,42 @@ async function api(path, opts) {
   return res.status === 204 ? null : res.json();
 }
 
+// Our own confirm box (a styled modal) instead of window.confirm — the native dialog can be
+// permanently silenced in Firefox ("don't show this again"), which would let a destructive action
+// fire with no prompt. Returns a Promise<boolean>; resolves false on Cancel / Esc / backdrop click.
+function confirmDialog({ title = 'Confirm', message = '', okLabel = 'OK', danger = false } = {}) {
+  return new Promise((resolve) => {
+    const modal = $('#confirm-modal');
+    const ok = $('#confirm-ok');
+    const cancel = $('#confirm-cancel');
+    $('#confirm-title').textContent = title;
+    $('#confirm-msg').textContent = message;
+    ok.textContent = okLabel;
+    ok.classList.toggle('danger', danger);
+    modal.classList.remove('hidden');
+    ok.focus();
+    const cleanup = (result) => {
+      modal.classList.add('hidden');
+      ok.removeEventListener('click', onOk);
+      cancel.removeEventListener('click', onCancel);
+      modal.removeEventListener('click', onBackdrop);
+      document.removeEventListener('keydown', onKey);
+      resolve(result);
+    };
+    const onOk = () => cleanup(true);
+    const onCancel = () => cleanup(false);
+    const onBackdrop = (e) => { if (e.target === modal) cleanup(false); };
+    const onKey = (e) => {
+      if (e.key === 'Escape') cleanup(false);
+      if (e.key === 'Enter') cleanup(true);
+    };
+    ok.addEventListener('click', onOk);
+    cancel.addEventListener('click', onCancel);
+    modal.addEventListener('click', onBackdrop);
+    document.addEventListener('keydown', onKey);
+  });
+}
+
 function toast(msg, isErr) {
   const t = $('#toast');
   t.textContent = msg;
@@ -200,14 +236,24 @@ async function setFeedback(id, value) {
 }
 
 async function deleteTrack(id, fromModal) {
-  const t = libTracks.find((x) => String(x.id) === String(id));
+  // The track may live in either list (the shared editor opens over Library or Audition cards).
+  const t = libTracks.find((x) => String(x.id) === String(id))
+    || audTracks.find((x) => String(x.id) === String(id));
   const label = t ? `${t.artist || ''} — ${t.title || t.raw_title || id}` : `track ${id}`;
-  if (!confirm(`Delete "${label}"?\n\nRemoves the library file and drops it from the player at the next sync. This can't be undone.`)) return;
+  const isAudition = fromModal && editIsAudition;
+  const ok = await confirmDialog({
+    title: 'Delete track?',
+    message: `“${label}” — removes the library file and drops it from the player at the next sync. This can't be undone.`,
+    okLabel: 'Delete', danger: true,
+  });
+  if (!ok) return;
   try {
     await api(`/api/tracks/${id}`, { method: 'DELETE' });
     if (fromModal) closeEdit();   // confirmed above, so it's safe to tear the modal down now
     toast('deleted');
-    loadLibrary();
+    // Refresh the list the deleted track belonged to (an audition is excluded from the Library).
+    if (isAudition) { loadAuditions(); updateAuditionBadge(); }
+    else loadLibrary();
   } catch (e) { toast(`delete: ${e.message}`, true); }
 }
 

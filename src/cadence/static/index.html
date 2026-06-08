@@ -192,6 +192,19 @@
     <img id="lightbox-img" alt="cover" src="">
   </div>
 
+  <!-- Our own confirm dialog (replaces window.confirm, which Firefox lets you permanently
+       suppress via "don't show again" — which silently breaks destructive confirmations). -->
+  <div id="confirm-modal" class="modal hidden">
+    <div class="modal-box confirm-box">
+      <h3 id="confirm-title">Confirm</h3>
+      <p id="confirm-msg"></p>
+      <div class="confirm-actions">
+        <button id="confirm-cancel" class="secondary">Cancel</button>
+        <button id="confirm-ok" class="danger">OK</button>
+      </div>
+    </div>
+  </div>
+
   <script src="/static/app.js"></script>
 </body>
 </html>

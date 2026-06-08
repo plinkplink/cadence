@@ -7,63 +7,57 @@ the standing contracts/gotchas that still bite, and open deferred work. Compress
 
 ---
 
-## NOW / NEXT — UI/UX batch, then ListenBrainz (R4 core is DONE)
+## NOW / NEXT — UI/UX batch SHIPPED; next = ListenBrainz (R4 core is DONE)
 
 **R4b shipped + deployed — the core recommendation engine is complete**
-(R1→R5→R2→R3→R3-followup→R4a→**R4b**). Suite **180 pass / 5 smoke deselected**. Everything from the
-R4b session is now merged to `main` and **live** (PR #27 R4b ranking + PR #28 audition badge/filter
-+ the artist/title seeding fix; the split-merge that initially stranded #28's commits is resolved).
-The two R-phase axes are both live: **sources** surface candidates (similar + tag round-robin in
-`discover.py`), **R4 ranks/filters** them by taste. New sources still just drop into the #22
-round-robin and get ranked for free — keep that source-agnostic contract.
+(R1→R5→R2→R3→R3-followup→R4a→**R4b**). The two R-phase axes are both live: **sources** surface
+candidates (similar + tag round-robin in `discover.py`), **R4 ranks/filters** them by taste. New
+sources still just drop into the #22 round-robin and get ranked for free — keep that source-agnostic
+contract.
 
-**▶ NEXT SESSION = a UI/UX batch FIRST, then ListenBrainz** (agreed with the user 2026-06-07 — they
-want to live with the recommender for a few days and polish the UX before adding a source). The four
-changes below are **UI-layer only, zero engine risk**. Design decisions are locked (user picked all
-the recommended options); this is ready to build. ListenBrainz (further below) comes after.
+**▶ UI/UX batch SHIPPED 2026-06-08 — `PR #30` merged (`ui-ux-batch`) + a confirm-dialog follow-up
+(`ui-confirm-dialog`).** The pre-ListenBrainz UX polish the user wanted before adding a source
+(they're test-driving the recommender for a few days). All **UI-layer only, zero engine risk.**
+Suite **183 pass / 5 smoke deselected** (+3 in `test_dashboard.py`). What landed:
 
-**UI/UX batch — locked design (build before ListenBrainz):**
+1. **Auditions out of the Library — Audition tab only.** New `exclude_auditions: bool=False` param on
+   `GET /api/tracks` → `(source_kind IS NULL OR source_kind != 'audition')`; `loadLibrary` always
+   sends it. Retired the redundant PR #28 Library stopgaps (the `🎧 audition` `srcBadge`/`.src-badge`
+   and the `#f-source` select + listener). Promotion now also **nulls `candidate_score`** (a kept
+   track joins the Library, where a stale audition rank is meaningless). The server `source_kind`
+   filter param stays (Audition tab + future sources use it).
 
-1. **Auditions out of the main Library — show them ONLY in the Audition tab.** The mixed-in
-   auditions are cluttery/confusing. *Server:* add an `exclude_auditions: bool=False` param to
-   `GET /api/tracks` → `(source_kind IS NULL OR source_kind != 'audition')`; the Library calls it,
-   the Audition tab still uses `source_kind=audition`. *Client:* `loadLibrary` always sends
-   `exclude_auditions=1`. **Retire the PR #28 stopgaps now made redundant in the Library:** the
-   `🎧 audition` badge (`srcBadge` + `.src-badge` CSS) and the `#f-source` select + its listener.
-   Keep the server-side `source_kind` filter param (the Audition tab + future sources use it).
-   Promoted auditions (upvote → `source_kind='manual'`) appear in the Library automatically.
-   *(Optional tidy: null `candidate_score` on promotion so a kept track stops carrying a stale
-   score — list_tracks still attaches `score_why` to any row with a non-null score.)*
+2. **Audition cards open the shared `#edit-modal`** (player + feedback + delete). New **"why this
+   track" panel** (`#edit-why`, `renderWhyPanel`): score · provenance · `score_why` reasoning, shown
+   only when `candidate_score` is non-null — built as its own extensible block (the seam to grow
+   later into a verbose reranker / chat over a music model; out of scope now). `get_track` now
+   attaches the derived `score_why` too (factored into `app._attach_score_why`, shared with the
+   list). Card keeps its inline player + thumbs for triage (both `stopPropagation`). Modal feedback
+   in the audition context refreshes the queue + closes.
 
-2. **Unify the cards on the EXISTING editor modal (shared by both tabs).** The `#edit-modal`
-   already IS ~90% of the "combined card": cover (+replace/lightbox), a full `<audio controls>`
-   player (natively scrubbable + volume), artist/title edit, feedback (thumbs + reason chips +
-   `#edit-notes`), trim editor, delete. *Plan:* make an **audition card body click open `openEdit`**
-   (today it's inert; keep the card's quick inline player + thumbs + score/why for triage, and keep
-   `stopPropagation` on the card's feedback buttons). Add a **"why this track" panel** to the modal
-   (shown when `candidate_score` is non-null): the numeric score, the **seed = provenance**
-   (`discovered_via` → "via #neurofunk" / "via Noisia"), and the **reasoning = `score_why`** line.
-   Build that panel as its own extensible block — it's the seam the user wants to grow later into a
-   verbose reranker + optional chat over a music-understanding model (MOSS-Music-style); **explicitly
-   out of scope now**, just leave it room. After a promote/drop from the modal in the audition
-   context, refresh the audition list + close. (Native `<audio controls>` already gives volume +
-   scrub, so "missing volume/scrub" was really "auditions never had the modal.")
+3. **Dropped the auto preview-from-the-drop.** Audition player plays from 0:00 (no `#t=` fragment);
+   trim editor (`#trim-editor`) hidden for auditions, kept for Library/manual (cuts the *device*
+   export). `detect_drop`/`preview_start_sec` now unused by the UI — data left as-is (retire the pass
+   in a later cleanup; not load-bearing).
 
-3. **Drop the auto "preview from the drop"; KEEP the manual trim editor for Library tracks.** Stop
-   seeking the audition player to `preview_start_sec` (remove the `#t=` media-fragment) — play from
-   0:00 and let the user scrub. **Hide the trim editor in the modal for auditions** (off-device until
-   promoted); keep it for Library/manual tracks (it cuts a long intro/silence from the *device*
-   export — different purpose, still valuable for the runner). The `detect_drop` worker pass +
-   `preview_start_sec` column become unused by the UI — leave the data as-is; the pass can be retired
-   in a later cleanup (not load-bearing once the UI stops reading it).
+4. **Unrated-audition count badge on the Audition nav tab** via new `GET /api/discover/pending`
+   (`count_unrated_auditions`); `updateAuditionBadge()` runs on app start + after refill/rating. The
+   in-tab `#aud-count` "N waiting" stays.
 
-4. **Count badge on the Audition nav tab** (nudge). Show the unrated-audition count on the tab
-   button itself, updated on app start + after refill/rating. *Suggested:* a tiny
-   `GET /api/discover/pending` returning `discover.count_unrated_auditions(db)`, or piggyback the
-   existing list `total`. (The in-tab `#aud-count` "N waiting" stays.)
+5. **Custom confirm dialog** (`ui-confirm-dialog` branch — the follow-up): replaced `window.confirm`
+   in `deleteTrack` with our own styled modal (`#confirm-modal` + `confirmDialog()` → `Promise<bool>`,
+   Esc/backdrop = cancel, Enter = OK). Firefox lets you permanently silence the native dialog ("don't
+   show again"), which silently breaks destructive confirms — the user hit exactly that. Also fixed a
+   latent bug from item 2: deleting an audition from the shared modal now refreshes the audition list
+   + badge (not the Library, which excludes it).
 
-*Tests:* the two server bits (`exclude_auditions` filter, the count endpoint) get unit tests in the
-mocked suite; the rest is manual UI verification. Then `sudo systemctl restart cadence` to deploy.
+**⚠️ NOT yet deployed.** `PR #30` is merged to `main` but the live service has NOT been restarted
+since, and `ui-confirm-dialog` isn't merged yet. **To deploy: merge `ui-confirm-dialog`, then
+`sudo systemctl restart cadence`** (user-run — sudoers blocks the agent). The deploy is static assets
++ a little Python; the §6 `no-cache` middleware forces browser revalidation, so no hard-refresh
+needed. **Post-deploy smoke:** auditions vanish from the Library (Audition tab only), an audition
+card click opens the modal with the "why this track" panel, the nav-tab count badge shows, and a
+Delete pops our own styled box (no native confirm).
 
 **▶ THEN = ListenBrainz candidate source.** User is manually re-cleaning the handful of pre-seeding
 auditions that got channel-as-artist names — no backfill code needed.
@@ -99,11 +93,12 @@ artist, bpm, ctx)` is the pure, testable core.
 **Signal volume (checked 2026-06-06):** live DB has **52 rated tracks** (11 👍 / 12 🔥 / 29 👎) over
 242 total — enough for ranking to bite.
 
-**Deploy status:** R4a + R4b ranking + the audition badge/filter + the seeding fix are all
-**merged (#26/#27/#28) and deployed** — the live service runs them as of the 2026-06-06 restart.
-Nothing R-phase is pending deploy. (Reminder for future static-asset changes: the §6 `no-cache`
-middleware forces browser revalidation, so a hard-refresh shouldn't be needed if the UI looks
-stale — check that middleware first.)
+**Deploy status:** everything R-phase (R4a + R4b ranking + the audition badge/filter + the seeding
+fix, #26/#27/#28) is **merged and deployed** — live as of the 2026-06-06 restart. **PENDING deploy:**
+the UI/UX batch (`PR #30`, merged to `main`) and the `ui-confirm-dialog` follow-up (not yet merged) —
+see the NOW/NEXT block: merge `ui-confirm-dialog`, then `sudo systemctl restart cadence`. (Reminder
+for static-asset changes: the §6 `no-cache` middleware forces browser revalidation, so a hard-refresh
+shouldn't be needed if the UI looks stale — check that middleware first.)
 
 ---
 
@@ -239,6 +234,15 @@ stale — check that middleware first.)
 
 ## Release ledger (newest first — full detail in git / Cadence.md)
 
+- **UI/UX batch — pre-ListenBrainz UX polish.** `PR #30` (`ui-ux-batch`, off `main` `3312528`) +
+  `ui-confirm-dialog` follow-up. UI-layer only, zero engine risk. (1) Auditions out of the Library
+  via `exclude_auditions` param on `/api/tracks`; retired the PR #28 `srcBadge`/`#f-source` stopgaps;
+  promotion nulls `candidate_score`. (2) Audition cards open the shared `#edit-modal` + a "why this
+  track" panel (`renderWhyPanel`/`_attach_score_why`, now also on `get_track`). (3) Dropped auto
+  preview-from-drop (`#t=` gone, play from 0:00); trim editor hidden for auditions. (4) Unrated-count
+  badge on the Audition nav tab via `GET /api/discover/pending`. (5) Custom `confirmDialog()` modal
+  replacing `window.confirm` (Firefox can permanently silence the native one → silent broken deletes).
+  Suite **183**. ⚠️ Merge `ui-confirm-dialog` + restart to deploy.
 - **R4b — candidate ranking.** Branch `recommender-r4b-ranking` (off `main` `5adc2ec`). Scorer in
   `discover.py`: `ScoringContext`/`build_scoring_context` + pure `score_candidate` = Σ signed
   tag/artist weights + harmonic-fit (R5 `_HARMONIC_FACTORS` vs dominant tempo bands) + novelty
