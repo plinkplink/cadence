@@ -51,13 +51,19 @@ Suite **183 pass / 5 smoke deselected** (+3 in `test_dashboard.py`). What landed
    latent bug from item 2: deleting an audition from the shared modal now refreshes the audition list
    + badge (not the Library, which excludes it).
 
-**⚠️ NOT yet deployed.** `PR #30` is merged to `main` but the live service has NOT been restarted
-since, and `ui-confirm-dialog` isn't merged yet. **To deploy: merge `ui-confirm-dialog`, then
-`sudo systemctl restart cadence`** (user-run — sudoers blocks the agent). The deploy is static assets
-+ a little Python; the §6 `no-cache` middleware forces browser revalidation, so no hard-refresh
-needed. **Post-deploy smoke:** auditions vanish from the Library (Audition tab only), an audition
-card click opens the modal with the "why this track" panel, the nav-tab count badge shows, and a
-Delete pops our own styled box (no native confirm).
+6. **Cadence favicon + header logo mark** (`branding-favicon-logo` branch, `PR #32`): added
+   `src/cadence/static/favicon.svg` — a beat/pulse spike glyph (navy `#06243a` polyline) on an
+   accent-blue rounded tile (`cad-tile` gradient `#54b3ff`→`#3ea6ff`, matching the "Sync now" button)
+   — and wired a matching header logo mark into `index.html`. Pure branding, no behaviour change.
+
+**✅ SHIPPED + DEPLOYED.** All three UI PRs are merged to `main` — `PR #30` (`ui-ux-batch`),
+`PR #31` (`ui-confirm-dialog`), `PR #32` (`branding-favicon-logo`) — and the live service was
+**restarted 2026-06-14** (`systemctl` active since), so the whole batch is running in production. The
+deploy was static assets + a little Python; the §6 `no-cache` middleware forces browser revalidation,
+so no hard-refresh was needed. **Smoke for any future static change** (`sudo systemctl restart
+cadence`, user-run — sudoers blocks the agent): auditions vanish from the Library (Audition tab only),
+an audition card click opens the modal with the "why this track" panel, the nav-tab count badge
+shows, a Delete pops our own styled box (no native confirm), and the favicon/header logo render.
 
 **▶ THEN = ListenBrainz candidate source.** User is manually re-cleaning the handful of pre-seeding
 auditions that got channel-as-artist names — no backfill code needed.
@@ -234,6 +240,10 @@ shouldn't be needed if the UI looks stale — check that middleware first.)
 
 ## Release ledger (newest first — full detail in git / Cadence.md)
 
+- **Branding — favicon + header logo.** `PR #32` (`branding-favicon-logo`). Added
+  `static/favicon.svg` (beat/pulse spike glyph, navy `#06243a` on the `cad-tile` accent-blue gradient)
+  + a matching header logo mark in `index.html`. Branding only, zero behaviour change. Deployed via
+  restart 2026-06-14.
 - **UI/UX batch — pre-ListenBrainz UX polish.** `PR #30` (`ui-ux-batch`, off `main` `3312528`) +
   `ui-confirm-dialog` follow-up. UI-layer only, zero engine risk. (1) Auditions out of the Library
   via `exclude_auditions` param on `/api/tracks`; retired the PR #28 `srcBadge`/`#f-source` stopgaps;
@@ -242,7 +252,7 @@ shouldn't be needed if the UI looks stale — check that middleware first.)
   preview-from-drop (`#t=` gone, play from 0:00); trim editor hidden for auditions. (4) Unrated-count
   badge on the Audition nav tab via `GET /api/discover/pending`. (5) Custom `confirmDialog()` modal
   replacing `window.confirm` (Firefox can permanently silence the native one → silent broken deletes).
-  Suite **183**. ⚠️ Merge `ui-confirm-dialog` + restart to deploy.
+  Suite **183**. `PR #31` (`ui-confirm-dialog`) merged; whole batch deployed via restart 2026-06-14.
 - **R4b — candidate ranking.** Branch `recommender-r4b-ranking` (off `main` `5adc2ec`). Scorer in
   `discover.py`: `ScoringContext`/`build_scoring_context` + pure `score_candidate` = Σ signed
   tag/artist weights + harmonic-fit (R5 `_HARMONIC_FACTORS` vs dominant tempo bands) + novelty
