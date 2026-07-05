@@ -92,6 +92,7 @@ $$('#tabs button').forEach((btn) => btn.addEventListener('click', () => {
   $$('#tabs button').forEach((b) => b.classList.toggle('active', b === btn));
   const tab = btn.dataset.tab;
   $$('.tab').forEach((s) => s.classList.toggle('active', s.id === `tab-${tab}`));
+  if (tab !== 'audition') stopTriageAudio();   // don't leave the triage preview playing off-tab
   if (tab === 'library') loadLibrary();
   if (tab === 'audition') loadAuditions();
   if (tab === 'playlist') { if (!bandPresets.length) loadPresets(); loadSaved(); }
@@ -496,16 +497,28 @@ $('#edit-art-file').addEventListener('change', async (e) => {
 // --- audition loop (R3 discovery) -------------------------------------------
 
 let audTracks = [];
+// Triage mode (Roadmap #5): a compact keyboard-driven list alongside the card view. `triageSel` is
+// the selected row index; `undoStack` remembers the last verdicts so `u` can revert a rate.
+let auditionView = 'cards';
+let triageSel = 0;
+let triagePlayingId = null;
+const undoStack = [];
 
 async function loadAuditions() {
   try {
     // Unrated auditions only: hide_downvoted drops the ones you've dropped; a kept (upvoted)
     // track is promoted to source_kind='manual' server-side, so it leaves this list too.
+    // Server order is candidate_score DESC (the default for source_kind=audition) — triage reuses it.
     const data = await api('/api/tracks?source_kind=audition&hide_downvoted=1');
     audTracks = data.tracks;
-    $('#aud-count').textContent = audTracks.length ? `${audTracks.length} waiting` : '';
+    triagePlayingId = null;
+    updateAuditionCountLabel();
     renderAuditions();
   } catch (e) { toast(`auditions: ${e.message}`, true); }
+}
+
+function updateAuditionCountLabel() {
+  $('#aud-count').textContent = audTracks.length ? `${audTracks.length} waiting` : '';
 }
 
 // "lastfm:similar:Noisia" -> "via Noisia · Last.fm"; "lastfm:tag:neurofunk" -> "via #neurofunk · Last.fm"
@@ -530,6 +543,13 @@ function scoreLine(t) {
 
 function renderAuditions() {
   $('#aud-empty').classList.toggle('hidden', audTracks.length > 0);
+  populateSeedSelect();
+  applyAuditionView();
+  if (auditionView === 'triage') renderTriage(); else renderAuditionCards();
+}
+
+// The card view (the original grid) — unchanged behaviour, now one of two audition views.
+function renderAuditionCards() {
   // Play from 0:00 and let the user scrub — no media fragment to the detected drop anymore.
   $('#aud-grid').innerHTML = audTracks.map((t) => `
     <div class="track-card aud-card" data-id="${t.id}">
@@ -553,6 +573,245 @@ function renderAuditions() {
   $$('#aud-grid .aud-audio').forEach((a) => a.addEventListener('click', (e) => e.stopPropagation()));
   $$('#aud-grid .aud-card').forEach((card) => card.addEventListener('click', () => openEdit(card.dataset.id)));
 }
+
+// --- triage list mode (Roadmap #5) ------------------------------------------
+
+// Show/hide the two views + reflect the active toggle. Pause the shared player when we leave triage.
+function applyAuditionView() {
+  const triage = auditionView === 'triage';
+  $('#aud-grid').classList.toggle('hidden', triage);
+  $('#aud-triage').classList.toggle('hidden', !triage);
+  $('#aud-view-cards').classList.toggle('active', !triage);
+  $('#aud-view-triage').classList.toggle('active', triage);
+  if (!triage) stopTriageAudio();
+}
+
+function setAuditionView(v) {
+  auditionView = v;
+  renderAuditions();
+}
+
+// Client mirror of the server's provenance grouping is NOT used here — "kill this seed" targets one
+// exact `discovered_via` source, so the select lists distinct raw provenance strings in the queue.
+function populateSeedSelect() {
+  const sel = $('#aud-seed-sel');
+  if (!sel) return;
+  const cur = sel.value;
+  const seeds = [...new Set(audTracks.map((t) => t.discovered_via).filter(Boolean))].sort();
+  sel.innerHTML = '<option value="">seed…</option>' +
+    seeds.map((s) => `<option value="${esc(s)}">${provenance(s) || esc(s)}</option>`).join('');
+  if (seeds.includes(cur)) sel.value = cur;
+}
+
+function renderTriage() {
+  if (triageSel >= audTracks.length) triageSel = Math.max(0, audTracks.length - 1);
+  $('#aud-triage-table tbody').innerHTML = audTracks.map((t, i) => {
+    const s = t.candidate_score;
+    const cls = s > 0 ? 'score-pos' : s < 0 ? 'score-neg' : '';
+    const score = s == null ? '<span class="muted">ranking…</span>' : `★ ${Number(s).toFixed(2)}`;
+    const label = t.score_label ? `<div class="muted small">${esc(t.score_label)}</div>` : '';
+    const why = t.score_why ? esc(t.score_why) : '';
+    return `<tr data-id="${t.id}" data-idx="${i}">
+      <td class="num score-cell ${cls}">${score}${label}</td>
+      <td class="tr-track"><b>${esc(t.artist || t.channel || '')}</b> — ${esc(t.title || t.raw_title || '')}
+        <div class="muted small">${fmt1(t.bpm)} bpm · ${fmtDur(t.duration_sec)}</div></td>
+      <td class="muted small">${provenance(t.discovered_via)}</td>
+      <td class="muted small tr-why" title="${why}">${why}</td>
+      <td><button class="icon tr-play" data-idx="${i}" title="Play / pause (space)">▶</button></td>
+      <td class="tr-rate">
+        <button class="icon" data-idx="${i}" data-v="up" title="👍 keep — f">👍</button>
+        <button class="icon" data-idx="${i}" data-v="fire" title="🔥 banger — h / ⇧f">🔥</button>
+        <button class="icon" data-idx="${i}" data-v="down" title="👎 reject — x">👎</button>
+        <button class="icon" data-idx="${i}" data-v="drop" title="🗑 drop / hard-delete — d">🗑</button>
+      </td>
+    </tr>`;
+  }).join('');
+  $$('#aud-triage-table tbody tr').forEach((tr) => tr.addEventListener('click', () => {
+    triageSel = Number(tr.dataset.idx); highlightTriage();
+  }));
+  $$('#aud-triage-table .tr-play').forEach((b) => b.addEventListener('click', (e) => {
+    e.stopPropagation(); triageSel = Number(b.dataset.idx); triagePlayToggle();
+  }));
+  $$('#aud-triage-table .tr-rate button').forEach((b) => b.addEventListener('click', (e) => {
+    e.stopPropagation(); triageAct(Number(b.dataset.idx), b.dataset.v);
+  }));
+  highlightTriage();
+}
+
+function highlightTriage() {
+  const rows = $$('#aud-triage-table tbody tr');
+  rows.forEach((tr) => {
+    tr.classList.toggle('sel', Number(tr.dataset.idx) === triageSel);
+    tr.classList.toggle('playing', Number(tr.dataset.id) === triagePlayingId);
+  });
+  const sel = rows[triageSel];
+  if (sel) sel.scrollIntoView({ block: 'nearest' });
+}
+
+function moveTriage(delta) {
+  if (!audTracks.length) return;
+  triageSel = Math.max(0, Math.min(audTracks.length - 1, triageSel + delta));
+  highlightTriage();
+}
+
+function stopTriageAudio() {
+  const a = $('#triage-audio');
+  a.pause(); a.removeAttribute('src'); a.load();
+  triagePlayingId = null;
+}
+
+function triagePlayToggle() {
+  const t = audTracks[triageSel];
+  if (!t) return;
+  const a = $('#triage-audio');
+  if (triagePlayingId !== t.id) {
+    a.src = `/api/tracks/${t.id}/audio`;
+    triagePlayingId = t.id;
+    a.play().catch(() => {});
+  } else if (a.paused) {
+    a.play().catch(() => {});
+  } else {
+    a.pause();
+  }
+  highlightTriage();
+}
+
+// Apply one verdict to the selected/clicked row. Optimistic: the row leaves the local list at once
+// (triage stays fast — no full reload per keystroke), the single-verdict API fires in the background,
+// and the action is pushed onto `undoStack`. A rate uses the single feedback endpoint; a drop uses
+// the single hard-delete — both the same server paths the batch endpoint reuses.
+async function triageAct(idx, verdict) {
+  const t = audTracks[idx];
+  if (!t) return;
+  if (triagePlayingId === t.id) stopTriageAudio();
+  audTracks.splice(idx, 1);
+  if (triageSel >= audTracks.length) triageSel = Math.max(0, audTracks.length - 1);
+  updateAuditionCountLabel();
+  renderTriage();
+  try {
+    if (verdict === 'drop') {
+      await api(`/api/tracks/${t.id}`, { method: 'DELETE' });
+      undoStack.push({ kind: 'drop', track: t });
+      toast('dropped — hard-deleted, can’t be undone');
+    } else {
+      const fb = verdict === 'up' ? 1 : verdict === 'fire' ? 2 : -1;
+      const res = await api(`/api/tracks/${t.id}/feedback`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ feedback: fb, reason_tags: t.reason_tags || [], notes: t.notes || null }),
+      });
+      undoStack.push({ kind: 'rate', track: t, prevFeedback: t.feedback ?? null, promoted: !!(res && res.promoted) });
+      toast(res && res.promoted ? 'kept — added to your library, syncs to the player'
+        : (fb === -1 ? 'rejected — dropped from the queue' : 'rated'));
+    }
+    updateAuditionBadge();
+  } catch (e) {
+    toast(`verdict: ${e.message}`, true);
+    loadAuditions();   // the optimistic removal may be wrong — resync with the server
+  }
+}
+
+// Undo the last verdict where feasible. A rate is reverted by re-rating to the previous value
+// (usually null → clears the rating). What undo CAN'T recover: a `drop` (hard delete — the row/file
+// are gone), and a promoted 👍/🔥 only has its rating cleared — promotion is terminal, so the track
+// stays in your Library (delete it there if unwanted) rather than returning to the audition queue.
+async function triageUndo() {
+  const last = undoStack.pop();
+  if (!last) { toast('nothing to undo'); return; }
+  if (last.kind === 'drop') {
+    toast('can’t undo a drop — it was a hard delete', true);
+    return;
+  }
+  try {
+    await api(`/api/tracks/${last.track.id}/feedback`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ feedback: last.prevFeedback, reason_tags: last.track.reason_tags || [], notes: last.track.notes || null }),
+    });
+    toast(last.promoted ? 'rating cleared (already promoted — remove it from the Library if unwanted)' : 'undone');
+    loadAuditions();
+    updateAuditionBadge();
+  } catch (e) { toast(`undo: ${e.message}`, true); }
+}
+
+// --- bulk triage actions (batch endpoint) -----------------------------------
+
+async function runBatch(verdicts) {
+  if (!verdicts.length) return;
+  try {
+    const r = await api('/api/discover/verdict-batch', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ verdicts }),
+    });
+    const c = r.counts;
+    toast(`applied ${c.applied}${c.skipped ? `, skipped ${c.skipped}` : ''}`);
+  } catch (e) { toast(`batch: ${e.message}`, true); }
+  // Refresh the queue + badge ONCE at the end (the batch contract) — not per item.
+  undoStack.length = 0;   // bulk hard-deletes aren't individually undoable
+  loadAuditions();
+  updateAuditionBadge();
+}
+
+async function dropBelowScore() {
+  const v = parseFloat($('#aud-drop-score').value);
+  if (Number.isNaN(v)) { toast('enter a score threshold first', true); return; }
+  // Only scored rows strictly below the threshold; unscored ("ranking…") rows are left alone.
+  const targets = audTracks.filter((t) => t.candidate_score != null && t.candidate_score < v);
+  if (!targets.length) { toast('no auditions below that score'); return; }
+  const ok = await confirmDialog({
+    title: 'Drop low-scoring auditions?',
+    message: `Hard-delete ${targets.length} audition(s) scoring below ★${v}. This removes their library files and can’t be undone.`,
+    okLabel: `Drop ${targets.length}`, danger: true,
+  });
+  if (!ok) return;
+  await runBatch(targets.map((t) => ({ track_id: t.id, verdict: 'drop' })));
+}
+
+async function killSeed() {
+  const seed = $('#aud-seed-sel').value;
+  if (!seed) { toast('pick a seed first', true); return; }
+  const targets = audTracks.filter((t) => t.discovered_via === seed);
+  if (!targets.length) { toast('no unrated auditions from that seed'); return; }
+  const ok = await confirmDialog({
+    title: 'Kill this seed?',
+    message: `Hard-delete all ${targets.length} unrated audition(s) discovered via “${provenance(seed) || seed}”. This removes their library files and can’t be undone.`,
+    okLabel: `Drop ${targets.length}`, danger: true,
+  });
+  if (!ok) return;
+  await runBatch(targets.map((t) => ({ track_id: t.id, verdict: 'drop' })));
+}
+
+// View toggle + bulk buttons.
+$('#aud-view-cards').addEventListener('click', () => setAuditionView('cards'));
+$('#aud-view-triage').addEventListener('click', () => setAuditionView('triage'));
+$('#aud-drop-below').addEventListener('click', dropBelowScore);
+$('#aud-kill-seed').addEventListener('click', killSeed);
+['play', 'pause', 'ended'].forEach((ev) =>
+  $('#triage-audio').addEventListener(ev, () => { if (auditionView === 'triage') highlightTriage(); }));
+
+// Keyboard shortcuts — active only in triage mode on the Audition tab, and SUPPRESSED whenever a
+// text field / select / contenteditable has focus or any modal is open (so typing a note or a
+// threshold never fires a verdict).
+function triageActive() {
+  return auditionView === 'triage'
+    && $('#tab-audition').classList.contains('active')
+    && audTracks.length > 0;
+}
+function typingOrModalOpen() {
+  const el = document.activeElement;
+  if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)) return true;
+  return ['#edit-modal', '#confirm-modal', '#lightbox'].some((s) => !$(s).classList.contains('hidden'));
+}
+document.addEventListener('keydown', (e) => {
+  if (!triageActive() || typingOrModalOpen() || e.metaKey || e.ctrlKey || e.altKey) return;
+  const k = e.key;
+  if (k === 'j' || k === 'ArrowDown') { e.preventDefault(); moveTriage(1); }
+  else if (k === 'k' || k === 'ArrowUp') { e.preventDefault(); moveTriage(-1); }
+  else if (k === ' ') { e.preventDefault(); triagePlayToggle(); }
+  else if (k === 'f' || k === 'F') { e.preventDefault(); triageAct(triageSel, e.shiftKey ? 'fire' : 'up'); }
+  else if (k === 'h' || k === 'H') { e.preventDefault(); triageAct(triageSel, 'fire'); }
+  else if (k === 'x' || k === 'X') { e.preventDefault(); triageAct(triageSel, 'down'); }
+  else if (k === 'd' || k === 'D') { e.preventDefault(); triageAct(triageSel, 'drop'); }
+  else if (k === 'u' || k === 'U') { e.preventDefault(); triageUndo(); }
+});
 
 async function auditionFeedback(id, value) {
   const t = audTracks.find((x) => String(x.id) === String(id));

@@ -155,6 +155,93 @@ def _remove_archive_line(archive: Path, youtube_id: str) -> None:
             log.warning("could not rewrite archive %s: %s", archive, e)
 
 
+def _rate_track(conn, track_id: int, *, feedback: int | None,
+                reason_tags: list[str], notes: str | None) -> dict | None:
+    """Apply one rating verdict to a track + record the audition outcome — the SHARED single/batch path.
+
+    Mirrors the single feedback endpoint's semantics exactly so there is only one write path:
+    promotion on an up/🔥 rating of an `audition` (flip to `source_kind='manual'`, NULL the now-stale
+    `candidate_score`), the `feedback_at` stamping rules (set/refresh on a *changed* rating, preserve
+    on a same-rating note edit, NULL on clear), a `chars_done` reset when notes are present, and the
+    kept/rejected ledger write with the `candidate_score` snapshot captured *before* promotion nulls
+    it. It does **not** bump `updated_at` (no device re-bake) and does **not** commit or bump the
+    ratings-since-profile counter — the caller owns the transaction and the (once-per-request) counter
+    bump, so a batch can accumulate every verdict and bump the counter a single time. Returns the
+    response dict, or ``None`` when the track id is missing (the caller decides 404 vs skip-and-report).
+    """
+    row = conn.execute(
+        "SELECT source_kind, feedback, feedback_at, discovered_via, candidate_score, artist, title "
+        "FROM tracks WHERE id = ?", (track_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    promote = row["source_kind"] == "audition" and feedback in (1, 2)
+    chars_reset = ", chars_done = 0" if notes else ""
+    promo_sql = ", source_kind = 'manual', candidate_score = NULL" if promote else ""
+    if feedback is None:
+        feedback_at = None
+    elif feedback != row["feedback"] or row["feedback_at"] is None:
+        feedback_at = datetime.now(timezone.utc).isoformat()
+    else:
+        feedback_at = row["feedback_at"]
+    conn.execute(
+        f"UPDATE tracks SET feedback = ?, feedback_at = ?, reason_tags = ?, notes = ?"
+        f"{chars_reset}{promo_sql} WHERE id = ?",
+        (feedback, feedback_at,
+         json.dumps(reason_tags) if reason_tags else None, notes, track_id),
+    )
+    if row["source_kind"] == "audition":
+        verdict = None
+        if promote:
+            verdict = "kept"
+        elif feedback == -1 and row["feedback"] != -1:
+            verdict = "rejected"
+        if verdict:
+            outcomes.record(
+                conn, track_id=track_id, artist=row["artist"], title=row["title"],
+                discovered_via=row["discovered_via"],
+                candidate_score=row["candidate_score"], verdict=verdict,
+            )
+    return {"id": track_id, "feedback": feedback, "reason_tags": reason_tags, "notes": notes,
+            "source_kind": "manual" if promote else row["source_kind"], "promoted": promote}
+
+
+def _delete_track_row(conn, cfg, track_id: int) -> tuple[str, str | None]:
+    """Hard-delete a track (row + library file + archive line) — the SHARED single/batch delete path.
+
+    Records a ``deleted`` verdict for an *unrated* audition (the user threw it away — a miss), snapped
+    to the ledger before the row is gone. Does **not** commit — the caller owns the transaction (a
+    batch commits once). Returns ``(outcome, detail)`` so the caller chooses how to surface each case:
+
+      * ``("deleted", None)``       — removed.
+      * ``("missing", None)``       — no such id (single endpoint → 404; batch → skip-and-report).
+      * ``("in_flight", <status>)`` — the worker may be mid-write; refused (single → 409; batch →
+                                       skip-and-report rather than sink the whole batch).
+    """
+    row = conn.execute(
+        "SELECT status, filepath, youtube_id, source_kind, feedback, discovered_via, "
+        "candidate_score, artist, title FROM tracks WHERE id = ?", (track_id,)
+    ).fetchone()
+    if row is None:
+        return ("missing", None)
+    if row["status"] in _IN_FLIGHT:
+        return ("in_flight", row["status"])
+    if row["source_kind"] == "audition" and row["feedback"] is None:
+        outcomes.record(
+            conn, track_id=track_id, artist=row["artist"], title=row["title"],
+            discovered_via=row["discovered_via"],
+            candidate_score=row["candidate_score"], verdict="deleted",
+        )
+    if row["filepath"]:
+        try:
+            Path(row["filepath"]).unlink(missing_ok=True)
+        except OSError as e:
+            log.warning("could not delete library file %s: %s", row["filepath"], e)
+    _remove_archive_line(cfg.download.yt_dlp_archive, row["youtube_id"])
+    conn.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
+    return ("deleted", None)
+
+
 class EnqueueRequest(BaseModel):
     url: str
 
@@ -194,6 +281,21 @@ class MonitorAddRequest(BaseModel):
 
 class MonitorEnableRequest(BaseModel):
     enabled: bool
+
+
+# Roadmap #5 batch triage: the compact verdict vocabulary the Audition tab's bulk/keyboard actions
+# post. `up`/`fire`/`down` map to the feedback ratings (1/2/-1); `drop` is a hard delete.
+class VerdictItem(BaseModel):
+    track_id: int
+    verdict: str                # one of: up | fire | down | drop
+
+
+class VerdictBatchRequest(BaseModel):
+    verdicts: list[VerdictItem]
+
+
+# up/fire/down → the feedback rating; `drop` is handled separately (it's a delete, not a rating).
+_BATCH_RATING = {"up": 1, "fire": 2, "down": -1}
 
 
 def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> FastAPI:
@@ -402,64 +504,18 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
             raise HTTPException(status_code=400, detail="feedback must be -1, 1, 2, or null")
         notes = (req.notes or "").strip() or None   # blank / whitespace-only → NULL
         conn = db.conn()
-        # Roadmap #2: read the provenance + candidate_score + prior rating BEFORE the update — the
-        # promotion SQL below NULLs `candidate_score`, so the ledger snapshot must be captured now.
-        row = conn.execute(
-            "SELECT source_kind, feedback, feedback_at, discovered_via, candidate_score, artist, title "
-            "FROM tracks WHERE id = ?", (track_id,)
-        ).fetchone()
-        if row is None:
+        # The whole verdict (promotion, feedback_at, chars reset, ledger row) lives in `_rate_track`
+        # — the SAME helper the batch endpoint calls, so there is a single write path.
+        result = _rate_track(conn, track_id, feedback=req.feedback,
+                             reason_tags=req.reason_tags, notes=notes)
+        if result is None:
             raise HTTPException(status_code=404, detail=f"no track with id {track_id}")
-        promote = row["source_kind"] == "audition" and req.feedback in (1, 2)
-        # Re-distill only when there are notes to distill (re-running an empty distill is wasteful).
-        chars_reset = ", chars_done = 0" if notes else ""
-        # Promotion also nulls the candidate_score: a kept track joins the Library, where a stale
-        # audition rank is meaningless (and would otherwise still draw a "why this track" panel).
-        promo_sql = ", source_kind = 'manual', candidate_score = NULL" if promote else ""
-        # Roadmap #3: stamp `feedback_at` (UTC ISO) when the rating is set or changed — the recency
-        # signal the taste profile decays on. Clearing the rating (None) nulls it; re-submitting the
-        # *same* rating (e.g. only editing notes/chips) preserves the original stamp so a note edit
-        # doesn't reset the decay clock. This is metadata-only and must NOT touch `updated_at` — a
-        # bump would falsely mark the baked audio stale and trigger a device re-bake next sync.
-        if req.feedback is None:
-            feedback_at = None
-        elif req.feedback != row["feedback"] or row["feedback_at"] is None:
-            feedback_at = datetime.now(timezone.utc).isoformat()
-        else:
-            feedback_at = row["feedback_at"]
-        conn.execute(
-            f"UPDATE tracks SET feedback = ?, feedback_at = ?, reason_tags = ?, notes = ?"
-            f"{chars_reset}{promo_sql} WHERE id = ?",
-            (req.feedback, feedback_at,
-             json.dumps(req.reason_tags) if req.reason_tags else None,
-             notes, track_id),
-        )
         # R4a: a real rating (not a clear) is new taste signal — bump the since-profile counter so
         # the worker rebuilds the profile once enough have accrued. Library metadata, no rebake.
         if req.feedback is not None:
             taste.bump_rating_counter(conn)
-        # Roadmap #2: record the audition verdict to the durable ledger (same transaction, no
-        # `updated_at` bump — outcomes never touches `tracks`). A 👍/🔥 that promotes is a 'kept';
-        # a 👎 that *transitions* an audition into downvoted is a 'rejected' (re-downvoting an
-        # already-downvoted audition, or clearing a rating, records nothing — the ledger is a log of
-        # verdicts, not clicks). The snapshot uses the pre-NULL `candidate_score` read above.
-        if row["source_kind"] == "audition":
-            verdict = None
-            if promote:
-                verdict = "kept"
-            elif req.feedback == -1 and row["feedback"] != -1:
-                verdict = "rejected"
-            if verdict:
-                outcomes.record(
-                    conn, track_id=track_id, artist=row["artist"], title=row["title"],
-                    discovered_via=row["discovered_via"],
-                    candidate_score=row["candidate_score"], verdict=verdict,
-                )
         conn.commit()
-        return {"id": track_id, "feedback": req.feedback,
-                "reason_tags": req.reason_tags, "notes": notes,
-                "source_kind": "manual" if promote else row["source_kind"],
-                "promoted": promote}
+        return result
 
     @app.post("/api/discover/refill")
     def discover_refill():
@@ -489,6 +545,64 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         on app start without loading the whole audition list.
         """
         return {"count": discover.count_unrated_auditions(db)}
+
+    @app.post("/api/discover/verdict-batch")
+    def verdict_batch(req: VerdictBatchRequest):
+        """Apply a batch of audition verdicts in one request (Roadmap #5 — the batch triage flow).
+
+        Rating volume is the master bottleneck on the recommender, and per-track click→modal→rate→
+        reload friction is what caps it. This endpoint drains a whole refill of verdicts at once. Each
+        item is ``{track_id, verdict}`` with ``verdict ∈ {up, fire, down, drop}``:
+
+          * ``up``/``fire``/``down`` → the 1/2/-1 rating via `_rate_track` (the SAME single-verdict
+            helper the feedback endpoint uses — promotion semantics, the pre-NULL `candidate_score`
+            ledger snapshot, no `updated_at` bump; nothing is duplicated),
+          * ``drop`` → a hard delete via `_delete_track_row` (the SAME guarded delete the single
+            endpoint uses: the 'deleted' ledger verdict for an unrated audition, file + archive-line
+            removal, and the in-flight refusal).
+
+        **Skip-and-report, not fail-the-batch:** a missing row or an in-flight `drop` (worker mid-write)
+        is collected into ``skipped`` rather than raising, so one bad id can't sink a 15-track triage.
+
+        **Counter bumped ONCE:** the ratings-since-profile counter is incremented a single time at the
+        end (by the number of ratings applied), never per item — so a large batch can't trip a
+        mid-batch profile-rebuild storm at ``profile_refresh_every_n``. The whole batch is one
+        transaction (one commit). The client refreshes the audition badge/queue once afterwards.
+        """
+        conn = db.conn()
+        applied: list[dict] = []
+        skipped: list[dict] = []
+        rated = 0
+        for item in req.verdicts:
+            v = item.verdict
+            if v == "drop":
+                outcome, detail = _delete_track_row(conn, cfg, item.track_id)
+                if outcome == "deleted":
+                    applied.append({"track_id": item.track_id, "verdict": v, "action": "deleted"})
+                else:
+                    reason = "not found" if outcome == "missing" else f"in flight ({detail})"
+                    skipped.append({"track_id": item.track_id, "verdict": v, "reason": reason})
+            elif v in _BATCH_RATING:
+                result = _rate_track(conn, item.track_id, feedback=_BATCH_RATING[v],
+                                    reason_tags=[], notes=None)
+                if result is None:
+                    skipped.append({"track_id": item.track_id, "verdict": v, "reason": "not found"})
+                else:
+                    rated += 1
+                    applied.append({"track_id": item.track_id, "verdict": v,
+                                    "promoted": result["promoted"]})
+            else:
+                skipped.append({"track_id": item.track_id, "verdict": v,
+                                "reason": "unknown verdict"})
+        # Bump the since-profile counter ONCE for the whole batch (by the count of ratings applied),
+        # not per item — the anti-storm invariant. Same setting the single feedback path bumps; done
+        # inline (rather than N `taste.bump_rating_counter` calls) so it's a single write.
+        if rated:
+            set_setting(conn, taste.COUNTER_KEY,
+                        str(taste.ratings_since_profile(conn) + rated))
+        conn.commit()
+        return {"applied": applied, "skipped": skipped,
+                "counts": {"applied": len(applied), "skipped": len(skipped), "rated": rated}}
 
     @app.get("/api/discover/metrics")
     def discover_metrics():
@@ -571,34 +685,16 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         the serial worker is mid-write on; the device copy drops at the next reconcile sync.
         """
         conn = db.conn()
-        row = conn.execute(
-            "SELECT status, filepath, youtube_id, source_kind, feedback, discovered_via, "
-            "candidate_score, artist, title FROM tracks WHERE id = ?", (track_id,)
-        ).fetchone()
-        if row is None:
+        # The delete (row + file + archive line + a 'deleted' ledger verdict for an unrated audition)
+        # lives in `_delete_track_row` — the SAME helper the batch "drop" path calls.
+        outcome, detail = _delete_track_row(conn, cfg, track_id)
+        if outcome == "missing":
             raise HTTPException(status_code=404, detail=f"no track with id {track_id}")
-        if row["status"] in _IN_FLIGHT:
+        if outcome == "in_flight":
             raise HTTPException(
                 status_code=409,
-                detail=f"track is {row['status']} (in flight); wait until it settles to delete",
+                detail=f"track is {detail} (in flight); wait until it settles to delete",
             )
-        # Roadmap #2: deleting an *unrated* audition is itself a verdict ('deleted' — the user threw
-        # the candidate away without rating it, a miss for the recommender). A rated audition's
-        # verdict was already logged at rating time (kept/rejected), so we don't double-count. Snap
-        # the row to the ledger before the DELETE removes it — same transaction, one commit below.
-        if row["source_kind"] == "audition" and row["feedback"] is None:
-            outcomes.record(
-                conn, track_id=track_id, artist=row["artist"], title=row["title"],
-                discovered_via=row["discovered_via"],
-                candidate_score=row["candidate_score"], verdict="deleted",
-            )
-        if row["filepath"]:
-            try:
-                Path(row["filepath"]).unlink(missing_ok=True)
-            except OSError as e:
-                log.warning("could not delete library file %s: %s", row["filepath"], e)
-        _remove_archive_line(cfg.download.yt_dlp_archive, row["youtube_id"])
-        conn.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
         conn.commit()
         return {"deleted": track_id}
 

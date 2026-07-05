@@ -75,9 +75,33 @@
         <button id="aud-refill" title="Pull fresh candidates from your liked artists (Last.fm → YouTube)">↻ Refill audition queue</button>
         <span id="aud-count" class="muted"></span>
         <span class="spacer"></span>
-        <span class="muted">Click a card for the full player &amp; why. 👍/🔥 keeps it (joins your library &amp; syncs); 👎 drops it.</span>
+        <!-- Bulk triage (Roadmap #5): destructive, so both go through our confirmDialog with an exact
+             count. Both are hard deletes (say so in the dialog) — not undoable. -->
+        <label class="bulk muted" title="Hard-delete every unrated audition scoring below this value">drop &lt;
+          <input id="aud-drop-score" type="number" step="0.1" placeholder="score">
+          <button id="aud-drop-below" class="secondary">Drop below</button>
+        </label>
+        <label class="bulk muted" title="Kill a seed: hard-delete every unrated audition from one discovery source">seed
+          <select id="aud-seed-sel"><option value="">seed…</option></select>
+          <button id="aud-kill-seed" class="secondary">Kill seed</button>
+        </label>
+        <span class="view-toggle">
+          <button id="aud-view-triage" title="Triage list (keyboard-driven)">≣</button>
+          <button id="aud-view-cards" class="active" title="Card view">▦</button>
+        </span>
       </div>
       <div id="aud-grid" class="grid"></div>
+      <!-- Compact triage list: one row per candidate, keyboard-driven. Sorted by candidate_score
+           DESC (same server order as the cards). -->
+      <div id="aud-triage" class="triage-wrap hidden">
+        <p class="muted triage-help"><b>j</b>/<b>k</b> or ↑/↓ move · <b>space</b> play/pause · <b>f</b> 👍 · <b>h</b> or ⇧<b>f</b> 🔥 · <b>x</b> 👎 · <b>d</b> drop (hard delete) · <b>u</b> undo</p>
+        <table id="aud-triage-table" class="triage">
+          <thead><tr><th class="num">Score</th><th>Track</th><th>Source</th><th>Why</th><th>Play</th><th>Rate</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <!-- One shared preview player for triage mode (space toggles the selected row's preview). -->
+      <audio id="triage-audio" preload="none"></audio>
       <p id="aud-empty" class="muted hidden">No auditions waiting. Rate a few tracks 👍/🔥 in your library, then hit <b>Refill</b> to pull similar artists.</p>
     </section>
 
