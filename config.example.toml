@@ -66,6 +66,15 @@ blocklist      = []         # artist names to never audition, e.g. ["Taylor Swif
 tag_seeding    = true       # enable the tag source (top tracks of your most-liked sub-genre tags)
 num_tag_seeds  = 6          # how many top liked tags to expand per refill
 tag_blocklist  = []         # tags to never browse, e.g. ["pop", "mainstream"] (the guard, tag side)
+# Ranking bonus weights (R4b + roadmap #4). The audition score is
+#   Σ tag_weight + artist_weight + graph_bonus·neighbour-affinity + harmonic_bonus·fit + novelty_bonus·novelty.
+# graph_bonus scores a candidate ARTIST by its Last.fm similar-graph proximity to your liked/disliked
+# artists (the cold-start fill for the many auditions whose artist you haven't rated). DEFAULT OFF (0):
+# the LOO back-test (eval.py) showed it does NOT beat baseline on the current ratings — the similar
+# cache only holds LIKED seeds' neighbourhoods, and the downvoted auditions were themselves drawn from
+# those neighbourhoods, so "near a liked artist" doesn't yet separate keeps from rejects. Re-back-test
+# and raise this once disliked artists gain similar-cache coverage (see the PR notes / PASSDOWN).
+graph_bonus    = 0.0        # weight of the Last.fm graph-affinity term (back-tested OFF; 0 disables)
 taste_halflife_days = 180   # recency half-life (days) for a rating's weight in the taste profile: a
                             # rating this many days old counts half as much as a fresh one, so the
                             # profile tracks taste drift. Floored at 0.25× (a hard-won 👎 never fully

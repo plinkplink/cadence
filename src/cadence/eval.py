@@ -63,13 +63,18 @@ def _rated_rows(conn) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def _loo_context(others: list[dict], cfg: Config) -> discover.ScoringContext:
+def _loo_context(
+    others: list[dict], cfg: Config, similar_cache: dict[str, list[str]] | None = None
+) -> discover.ScoringContext:
     """Build a `ScoringContext` from a rated-row subset — the leave-one-out world for one held-out row.
 
-    The three DB-derived pieces of the production context are all rebuilt from `others` alone so the
+    The DB-derived pieces of the production context are all rebuilt from `others` alone so the
     held-out row leaks into none of them: the taste weights come from the deterministic floor over
     `others`, the dominant tempo bands from the liked tempos in `others`, and the novelty denominator
-    (`library_counts`) from the tags in `others`. Everything else (the bonus weights) is config.
+    (`library_counts`) from the tags in `others`. The roadmap #4 graph affinity is likewise built
+    from the *others* profile weights against the (static) `similar_cache` — since the held-out row's
+    artist only carries a non-zero weight when `others` also rates it, its own rating can never
+    contribute to the affinity map that scores it. Everything else (the bonus weights) is config.
 
     The floor is built with the *same* recency decay production uses (`[discovery].taste_halflife_days`
     over `feedback_at`), so the harness grades what the live scorer actually computes rather than an
@@ -88,20 +93,26 @@ def _loo_context(others: list[dict], cfg: Config) -> discover.ScoringContext:
         artist_weights=profile.artist_weights,
         bands=discover.dominant_bands_from_bpms(liked_bpms, cfg),
         library_counts=counts,
+        neighbor_affinity=discover.build_neighbor_affinity(
+            similar_cache or {}, profile.artist_weights
+        ),
         harmonic_bonus=cfg.discovery.harmonic_bonus,
         novelty_bonus=cfg.discovery.novelty_bonus,
+        graph_bonus=cfg.discovery.graph_bonus,
     )
 
 
-def score_loo(rows: list[dict], cfg: Config) -> list[tuple[int, float]]:
+def score_loo(
+    rows: list[dict], cfg: Config, similar_cache: dict[str, list[str]] | None = None
+) -> list[tuple[int, float]]:
     """Leave-one-out score every rated row against a context/profile built from *all the others*.
 
     Returns `(feedback, score)` aligned to `rows`. This is the core anti-leakage step: each held-out
     row is scored by the same `discover.score_candidate` production uses, but through a profile +
-    context that has never seen that row."""
+    context (incl. the graph-affinity map) that has never seen that row."""
     out: list[tuple[int, float]] = []
     for i, held in enumerate(rows):
-        ctx = _loo_context(rows[:i] + rows[i + 1:], cfg)
+        ctx = _loo_context(rows[:i] + rows[i + 1:], cfg, similar_cache)
         score = discover.score_candidate(
             tags=discover._candidate_tags(held), artist=held["artist"], bpm=held["bpm"], ctx=ctx
         )
@@ -183,12 +194,14 @@ def _calibrate(labelled: list[tuple[int, float]]) -> dict:
     return cal
 
 
-def evaluate_rows(rows: list[dict], cfg: Config) -> dict:
+def evaluate_rows(
+    rows: list[dict], cfg: Config, similar_cache: dict[str, list[str]] | None = None
+) -> dict:
     """The pure back-test: LOO-score `rows`, then compute AUC + calibration. No DB, no LLM.
 
     Degenerate inputs return gracefully rather than crash: 0 rows → empty result; 1 row or an
     all-same-sign set → `auc=None` (nothing to separate) but a (trivial) calibration still builds."""
-    labelled = score_loo(rows, cfg)
+    labelled = score_loo(rows, cfg, similar_cache)
     n_pos = sum(1 for fb, _ in labelled if fb in _POSITIVE)
     n_neg = sum(1 for fb, _ in labelled if fb in _NEGATIVE)
     return {
@@ -203,7 +216,7 @@ def evaluate_rows(rows: list[dict], cfg: Config) -> dict:
 
 def evaluate(conn, cfg: Config) -> dict:
     """Gather the rated tracks and back-test them (read-only; does not persist)."""
-    return evaluate_rows(_rated_rows(conn), cfg)
+    return evaluate_rows(_rated_rows(conn), cfg, discover.load_similar_cache(conn))
 
 
 def recompute_and_store(db: Database, cfg: Config) -> dict:

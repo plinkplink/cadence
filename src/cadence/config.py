@@ -146,6 +146,7 @@ class Discovery:
     # so the two bonuses below are weights on top of the (already-[-1,1]) taste terms.
     harmonic_bonus: float       # weight of the BPM harmonic-fit term (fits a dominant tempo band)
     novelty_bonus: float        # weight of the novelty term (rewards liked-but-rare tags)
+    graph_bonus: float          # weight of the Last.fm graph-affinity term (roadmap #4; 0 disables)
     score_floor: float          # drop a candidate before download if its provisional score is below this
 
 
@@ -341,6 +342,7 @@ def from_dict(data: dict) -> Config:
             taste_halflife_days=float(disc.get("taste_halflife_days", 180)),
             harmonic_bonus=float(disc.get("harmonic_bonus", 1.0)),
             novelty_bonus=float(disc.get("novelty_bonus", 0.5)),
+            graph_bonus=float(disc.get("graph_bonus", 0.0)),
             score_floor=float(disc.get("score_floor", 0.0)),
         ),
         monitor=Monitor(

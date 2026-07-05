@@ -370,13 +370,18 @@ class ScoringContext:
     `tag_weights`/`artist_weights` are the R4a taste profile (signed, [-1, 1], normalized keys).
     `bands` are the user's dominant tempo bands `(min, max, weight)` with `weight` in [0, 1] (the
     band's share of liked-track tempos), and `library_counts` is how often each tag already appears
-    in the established (non-audition) library — the denominator for the novelty term."""
+    in the established (non-audition) library — the denominator for the novelty term.
+    `neighbor_affinity` (roadmap #4) is the signed, capped Last.fm graph-affinity of a candidate
+    *artist* (normalized name → affinity): positive when the artist sits in liked artists' similar
+    lists, negative when near disliked ones — the cold-start signal for the `artist_term=0` hole."""
     tag_weights: dict[str, float] = field(default_factory=dict)
     artist_weights: dict[str, float] = field(default_factory=dict)
     bands: list[tuple[float, float, float]] = field(default_factory=list)
     library_counts: Counter[str] = field(default_factory=Counter)
+    neighbor_affinity: dict[str, float] = field(default_factory=dict)
     harmonic_bonus: float = 1.0
     novelty_bonus: float = 0.5
+    graph_bonus: float = 0.0
 
 
 def build_scoring_context(conn, cfg: Config) -> ScoringContext:
@@ -387,9 +392,102 @@ def build_scoring_context(conn, cfg: Config) -> ScoringContext:
         artist_weights=profile["artist_weights"],
         bands=_dominant_bands(conn, cfg),
         library_counts=_library_tag_counts(conn),
+        neighbor_affinity=build_neighbor_affinity(
+            load_similar_cache(conn), profile["artist_weights"]
+        ),
         harmonic_bonus=cfg.discovery.harmonic_bonus,
         novelty_bonus=cfg.discovery.novelty_bonus,
+        graph_bonus=cfg.discovery.graph_bonus,
     )
+
+
+# ---- Last.fm graph-affinity (roadmap #4) -----------------------------------
+#
+# The similar-artist graph already sitting in `lastfm_similar_cache` (from the R3 refill) is
+# distilled collaborative filtering. `artist_weights` covers only the *rated* artists, so nearly
+# every fresh audition scores `artist_term=0`; the graph fills that hole as a ranking signal — a
+# candidate artist earns positive affinity for appearing in a *liked* artist's similar list and
+# negative for a *disliked* one. Two hub-bias defences, tuned against `eval.py`'s LOO AUC:
+#   * `_GRAPH_RANK_DECAY` — geometric decay by rank *within* each list, so a seed's marquee
+#     neighbour counts far more than its long tail (the tail is where mega-hubs pile up), and
+#   * `_GRAPH_AFFINITY_CAP` — a clamp on each candidate's summed affinity, so one artist that is
+#     "similar to everything" can't dominate the ranking by sheer connectedness.
+# Built ONLY from the cache (no network in the scoring path); an artist absent from every cached
+# list simply gets 0 and the term degrades to today's `artist_term`-only behaviour.
+_GRAPH_RANK_DECAY = 0.85    # neighbour at rank i contributes seed_weight * DECAY**i
+_GRAPH_AFFINITY_CAP = 1.5   # |summed affinity| clamp per candidate artist (hub-bias guard)
+
+
+def load_similar_cache(conn) -> dict[str, list[str]]:
+    """Read `lastfm_similar_cache` into `{normalized seed artist → [similar names]}` (no network).
+
+    Keys are already normalized (`_cached_similar` stores `_norm(seed)`); empties are dropped. This
+    is the raw material for `build_neighbor_affinity` and the only cache read in the scoring path."""
+    out: dict[str, list[str]] = {}
+    for row in conn.execute("SELECT artist, similar FROM lastfm_similar_cache"):
+        sims = _decode(row["similar"])
+        if sims:
+            out[row["artist"]] = sims
+    return out
+
+
+def build_neighbor_affinity(
+    similar_cache: dict[str, list[str]],
+    artist_weights: dict[str, float],
+    *,
+    rank_decay: float | None = None,
+    cap: float | None = None,
+) -> dict[str, float]:
+    """Signed, rank-decayed, capped graph affinity per candidate artist — pure and testable.
+
+    For every cached seed that the taste profile has a (signed) weight for, each similar artist at
+    rank `i` accrues `seed_weight * rank_decay**i` (so a liked seed pushes its neighbours up, a
+    disliked seed pushes its neighbours down, and later ranks matter less). The per-candidate sum is
+    then clamped to `±cap` so no single over-connected artist dominates. Seeds the profile is
+    neutral on (weight 0 — including, in the LOO world, the held-out row's own artist) contribute
+    nothing, which is exactly the leakage guard the back-test relies on."""
+    decay = _GRAPH_RANK_DECAY if rank_decay is None else rank_decay
+    limit = _GRAPH_AFFINITY_CAP if cap is None else cap
+    affinity: dict[str, float] = {}
+    for seed_key, sims in similar_cache.items():
+        w = artist_weights.get(seed_key, 0.0)
+        if not w or not sims:
+            continue
+        for rank, name in enumerate(sims):
+            nkey = _norm(name)
+            if nkey:
+                affinity[nkey] = affinity.get(nkey, 0.0) + w * (decay ** rank)
+    return {k: round(max(-limit, min(limit, v)), 4) for k, v in affinity.items()}
+
+
+def top_neighbour_seed(
+    similar_cache: dict[str, list[str]],
+    artist_weights: dict[str, float],
+    artist: str | None,
+    *,
+    rank_decay: float | None = None,
+) -> str | None:
+    """The *liked* seed whose similar list contributes the most positive affinity to `artist`.
+
+    Powers the "in the neighbourhood of <artist>" explain line — only positive-weight (liked) seeds
+    are considered, so the line always names a liked artist. Returns the normalized seed key (the
+    caller resolves it to a display name) or None when no liked seed lists this artist."""
+    ckey = _norm(artist)
+    if not ckey:
+        return None
+    decay = _GRAPH_RANK_DECAY if rank_decay is None else rank_decay
+    best_seed, best_contrib = None, 0.0
+    for seed_key, sims in similar_cache.items():
+        w = artist_weights.get(seed_key, 0.0)
+        if w <= 0:
+            continue
+        for rank, name in enumerate(sims):
+            if _norm(name) == ckey:
+                contrib = w * (decay ** rank)
+                if contrib > best_contrib:
+                    best_seed, best_contrib = seed_key, contrib
+                break
+    return best_seed
 
 
 def _candidate_tags(row) -> list[str]:
@@ -416,17 +514,20 @@ def _unique_norm(tags) -> list[str]:
 def score_candidate(*, tags, artist, bpm, ctx: ScoringContext) -> float:
     """The R4b ranking score for one candidate — pure, so it's deterministically testable.
 
-        score = Σ tag_weight(tags) + artist_weight(artist) + harmonic-fit + novelty
+        score = Σ tag_weight(tags) + artist_weight(artist) + graph-affinity + harmonic-fit + novelty
 
-    The tag/artist terms are signed (disliked tokens subtract — that's the "− disliked" term);
-    harmonic-fit and novelty are non-negative bonuses scaled by their configured weights. A missing
-    `bpm` (a not-yet-enriched candidate) simply zeroes the harmonic term."""
+    The tag/artist terms are signed (disliked tokens subtract — that's the "− disliked" term); the
+    graph term is the signed Last.fm neighbour affinity of the *artist* (roadmap #4 — the cold-start
+    fill for `artist_term=0`, itself signed and already capped) scaled by `graph_bonus`; harmonic-fit
+    and novelty are non-negative bonuses scaled by their configured weights. A missing `bpm` (a
+    not-yet-enriched candidate) simply zeroes the harmonic term."""
     keys = _unique_norm(tags)
     tag_term = sum(ctx.tag_weights.get(k, 0.0) for k in keys)
     artist_term = ctx.artist_weights.get(_norm(artist), 0.0)
+    graph = ctx.neighbor_affinity.get(_norm(artist), 0.0) * ctx.graph_bonus
     harmonic = _harmonic_fit(bpm, ctx.bands) * ctx.harmonic_bonus
     novelty = _novelty(keys, ctx) * ctx.novelty_bonus
-    return round(tag_term + artist_term + harmonic + novelty, 4)
+    return round(tag_term + artist_term + graph + harmonic + novelty, 4)
 
 
 def _prescore(artist: str, via: str, ctx: ScoringContext) -> float:
@@ -522,12 +623,14 @@ def _novelty(keys: list[str], ctx: ScoringContext) -> float:
     return total
 
 
-def explain(*, tags, artist, profile: dict) -> str:
+def explain(*, tags, artist, profile: dict, neighbourhood: str | None = None) -> str:
     """A short human "why" line for an audition card, from the stored taste profile (no DB/bands).
 
     Surfaces the dominant interpretable signal — the top matching liked tags and the artist verdict
-    — rather than the exact formula; harmonic/novelty are score-only nuances. Pure and cheap so the
-    API can derive it per row without rebuilding a full `ScoringContext`."""
+    — rather than the exact formula; harmonic/novelty are score-only nuances. When the graph term
+    fired (roadmap #4), `neighbourhood` names the top-contributing liked artist so a cold artist
+    with `artist_term=0` still gets a human reason. Pure and cheap so the API can derive it per row
+    without rebuilding a full `ScoringContext`."""
     tw, aw = profile.get("tag_weights", {}), profile.get("artist_weights", {})
     matched = sorted(
         ((tw.get(k, 0.0), k) for k in _unique_norm(tags) if tw.get(k, 0.0) > 0),
@@ -541,6 +644,8 @@ def explain(*, tags, artist, profile: dict) -> str:
         parts.append(f"liked artist {artist}")
     elif artist_w < 0:
         parts.append(f"⚠ disliked artist {artist}")
+    if neighbourhood:
+        parts.append(f"in the neighbourhood of {neighbourhood}")
     if any(tw.get(k, 0.0) < 0 for k in _unique_norm(tags)):
         parts.append("has disliked tags")
     return "; ".join(parts) or "no strong taste signal yet"

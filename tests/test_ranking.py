@@ -29,15 +29,17 @@ def _set_profile(db, *, tag_weights=None, artist_weights=None):
 
 
 def _ctx(*, tag_weights=None, artist_weights=None, bands=None, library_counts=None,
-         harmonic_bonus=1.0, novelty_bonus=0.5):
+         neighbor_affinity=None, harmonic_bonus=1.0, novelty_bonus=0.5, graph_bonus=0.0):
     from collections import Counter
     return ScoringContext(
         tag_weights=tag_weights or {},
         artist_weights=artist_weights or {},
         bands=bands or [],
         library_counts=Counter(library_counts or {}),
+        neighbor_affinity=neighbor_affinity or {},
         harmonic_bonus=harmonic_bonus,
         novelty_bonus=novelty_bonus,
+        graph_bonus=graph_bonus,
     )
 
 
@@ -114,6 +116,87 @@ def test_novelty_ignores_disliked_tags():
     assert score_candidate(tags=["pop"], artist=None, bpm=None, ctx=ctx) == -0.5
 
 
+# ---- Last.fm graph-affinity term (roadmap #4) -------------------------------
+
+
+def test_affinity_is_rating_weighted_and_rank_decayed():
+    # A liked seed (+1) propagates positive affinity to its similar list, decayed by rank.
+    aff = discover.build_neighbor_affinity(
+        {"noisia": ["Phace", "Mefjus", "Ed Rush"]}, {"noisia": 1.0}, rank_decay=0.5, cap=99,
+    )
+    assert aff["phace"] == 1.0                    # rank 0: 1.0 * 0.5**0
+    assert aff["mefjus"] == 0.5                   # rank 1: 1.0 * 0.5**1
+    assert aff["ed rush"] == 0.25                 # rank 2: 1.0 * 0.5**2
+    assert aff["phace"] > aff["mefjus"] > aff["ed rush"]
+
+
+def test_affinity_is_signed_and_summed_across_seeds():
+    # A disliked seed (−1) pushes its neighbours negative; contributions from multiple seeds sum.
+    aff = discover.build_neighbor_affinity(
+        {"noisia": ["Phace"], "popstar": ["Phace"]},
+        {"noisia": 1.0, "popstar": -0.4}, rank_decay=1.0, cap=99,
+    )
+    assert aff["phace"] == round(1.0 - 0.4, 4)    # +1.0 (liked seed) + −0.4 (disliked seed)
+
+    neg = discover.build_neighbor_affinity(
+        {"popstar": ["Nobody"]}, {"popstar": -1.0}, rank_decay=1.0, cap=99,
+    )
+    assert neg["nobody"] == -1.0                  # purely-disliked neighbourhood is negative
+
+
+def test_affinity_is_capped_against_hub_bias():
+    # An artist that is "similar to everything" can't dominate: the summed affinity clamps to ±cap.
+    cache = {f"seed{i}": ["Megahub"] for i in range(10)}
+    weights = {f"seed{i}": 1.0 for i in range(10)}
+    aff = discover.build_neighbor_affinity(cache, weights, rank_decay=1.0, cap=1.5)
+    assert aff["megahub"] == 1.5                  # 10 * 1.0 clamped to the cap
+
+
+def test_affinity_neutral_seed_and_absent_artist_contribute_nothing():
+    # A seed the profile is neutral on (weight 0 — incl. an unrated/held-out artist) adds nothing,
+    # and a candidate absent from every cached list simply gets no key (→ 0 in the scorer).
+    aff = discover.build_neighbor_affinity(
+        {"noisia": ["Phace"], "unrated": ["Ghost"]}, {"noisia": 1.0}, cap=99,
+    )
+    assert "ghost" not in aff                     # 'unrated' seed has weight 0 → no propagation
+    assert aff.get("someone else", 0.0) == 0.0    # absent artist → 0
+
+
+def test_graph_term_in_score_candidate_signed_and_gated():
+    ctx = _ctx(neighbor_affinity={"phace": 0.6, "popstar": -0.5}, graph_bonus=2.0)
+    assert score_candidate(tags=[], artist="Phace", bpm=None, ctx=ctx) == 1.2      # 0.6 * 2.0
+    assert score_candidate(tags=[], artist="Popstar", bpm=None, ctx=ctx) == -1.0   # −0.5 * 2.0
+    assert score_candidate(tags=[], artist="Stranger", bpm=None, ctx=ctx) == 0.0   # absent → 0
+    # graph_bonus = 0 disables the term entirely.
+    off = _ctx(neighbor_affinity={"phace": 0.6}, graph_bonus=0.0)
+    assert score_candidate(tags=[], artist="Phace", bpm=None, ctx=off) == 0.0
+
+
+def test_graph_term_in_prescore():
+    # The artist name is known pre-download, so the graph term sharpens the junk-drop prescore.
+    ctx = _ctx(neighbor_affinity={"phace": 0.5}, graph_bonus=2.0)
+    assert discover._prescore("Phace", "lastfm:similar:Noisia", ctx) == 1.0   # 0.5 * 2.0
+    assert discover._prescore("Stranger", "lastfm:similar:Noisia", ctx) == 0.0
+
+
+def test_top_neighbour_seed_names_the_strongest_liked_contributor():
+    cache = {"noisia": ["Common Ground", "Phace"], "ronald jenkees": ["Phace"]}
+    aw = {"noisia": 0.2, "ronald jenkees": 1.0}
+    # Phace: from Noisia at rank 1 (0.2 * decay) vs Ronald Jenkees at rank 0 (1.0) → the latter wins.
+    assert discover.top_neighbour_seed(cache, aw, "Phace") == "ronald jenkees"
+    # A disliked-only seed never names a neighbourhood (the line always names a *liked* artist).
+    assert discover.top_neighbour_seed({"popstar": ["Phace"]}, {"popstar": -1.0}, "Phace") is None
+    assert discover.top_neighbour_seed(cache, aw, "Nobody") is None
+
+
+def test_explain_adds_neighbourhood_line():
+    profile = {"tag_weights": {}, "artist_weights": {}}
+    line = discover.explain(tags=[], artist="Phace", profile=profile, neighbourhood="Noisia")
+    assert "in the neighbourhood of Noisia" in line
+    # Absent neighbourhood → no line, unchanged behaviour.
+    assert "neighbourhood" not in discover.explain(tags=[], artist="Phace", profile=profile)
+
+
 # ---- context built from the DB ----------------------------------------------
 
 
@@ -134,6 +217,22 @@ def test_library_counts_exclude_auditions(db):
     _audition(db, youtube_id="aud00000000", subgenre="neurofunk", source_kind="audition")
     counts = discover._library_tag_counts(db.conn())
     assert counts["neurofunk"] == 1     # the audition candidate is not "established" taste
+
+
+def test_build_scoring_context_reads_similar_cache(db, cfg):
+    # build_scoring_context wires the DB similar-cache + profile artist_weights into neighbor_affinity.
+    import dataclasses as _dc
+    cfg = _dc.replace(cfg, discovery=_dc.replace(cfg.discovery, graph_bonus=1.5))
+    _set_profile(db, artist_weights={"noisia": 1.0})
+    db.conn().execute(
+        "INSERT INTO lastfm_similar_cache (artist, similar, fetched_at) VALUES (?, ?, ?)",
+        ("noisia", json.dumps(["Phace", "Mefjus"]), "2026-01-01T00:00:00+00:00"),
+    )
+    db.conn().commit()
+    ctx = discover.build_scoring_context(db.conn(), cfg)
+    assert ctx.graph_bonus == 1.5
+    assert ctx.neighbor_affinity.get("phace", 0.0) > 0.0        # liked seed's neighbour lifted
+    assert ctx.neighbor_affinity.get("phace") > ctx.neighbor_affinity.get("mefjus")  # rank decay
 
 
 # ---- the worker idle-pass scorer -------------------------------------------
@@ -247,6 +346,26 @@ def test_api_orders_auditions_by_score_with_why(db, cfg):
     top = data["tracks"][0]
     assert "neurofunk" in top["score_why"]                            # why line surfaced
     assert data["tracks"][2].get("score_why") is None                 # unscored row has no why
+
+
+def test_api_why_line_names_the_neighbourhood_when_graph_enabled(db, cfg):
+    # With graph_bonus > 0 and a cached liked-seed neighbourhood, a cold candidate (artist_term=0)
+    # gets the human "in the neighbourhood of <liked artist>" line.
+    cfg = dataclasses.replace(cfg, discovery=dataclasses.replace(cfg.discovery, graph_bonus=1.0))
+    _set_profile(db, artist_weights={"noisia": 1.0})
+    _audition(db, youtube_id="seedlike000", artist="Noisia", feedback=2, source_kind="manual",
+              candidate_score=None)
+    db.conn().execute(
+        "INSERT INTO lastfm_similar_cache (artist, similar, fetched_at) VALUES (?, ?, ?)",
+        ("noisia", json.dumps(["Phace"]), "2026-01-01T00:00:00+00:00"),
+    )
+    _audition(db, youtube_id="coldcand000", artist="Phace", candidate_score=2.0)
+    db.conn().commit()
+    app = create_app(cfg, worker=_NoopWorker())
+    with TestClient(app) as c:
+        data = c.get("/api/tracks?source_kind=audition").json()
+    why = next(t["score_why"] for t in data["tracks"] if t["youtube_id"] == "coldcand000")
+    assert "in the neighbourhood of Noisia" in why
 
 
 # ---- worker wiring ----------------------------------------------------------
