@@ -57,8 +57,8 @@ def _rated_rows(conn) -> list[dict]:
     `subgenre`/`genre`/`mood`) plus `artist`/`bpm`/`feedback` — so a row can be fed straight to both
     the deterministic profile builder and the pure scorer without reshaping."""
     rows = conn.execute(
-        "SELECT feedback, artist, bpm, lastfm_tags, subgenre, genre, mood "
-        "FROM tracks WHERE feedback IN (-1, 1, 2) ORDER BY id DESC"
+        "SELECT feedback, feedback_at, artist, bpm, lastfm_tags, subgenre, genre, mood "
+        "FROM tracks WHERE feedback IN (-1, 1, 2) ORDER BY feedback_at DESC, id DESC"
     ).fetchall()
     return [dict(r) for r in rows]
 
@@ -69,8 +69,15 @@ def _loo_context(others: list[dict], cfg: Config) -> discover.ScoringContext:
     The three DB-derived pieces of the production context are all rebuilt from `others` alone so the
     held-out row leaks into none of them: the taste weights come from the deterministic floor over
     `others`, the dominant tempo bands from the liked tempos in `others`, and the novelty denominator
-    (`library_counts`) from the tags in `others`. Everything else (the bonus weights) is config."""
-    profile = taste._deterministic_profile(others) if others else taste.TasteProfile()
+    (`library_counts`) from the tags in `others`. Everything else (the bonus weights) is config.
+
+    The floor is built with the *same* recency decay production uses (`[discovery].taste_halflife_days`
+    over `feedback_at`), so the harness grades what the live scorer actually computes rather than an
+    undecayed shadow of it."""
+    profile = (
+        taste._deterministic_profile(others, halflife_days=cfg.discovery.taste_halflife_days)
+        if others else taste.TasteProfile()
+    )
     liked_bpms = [r["bpm"] for r in others if r["feedback"] in _POSITIVE and r["bpm"] is not None]
     counts = discover.Counter()
     for row in others:

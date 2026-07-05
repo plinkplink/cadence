@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 from collections import Counter
+from datetime import datetime, timezone
 
 from . import librarian
 from .config import Config
@@ -43,6 +44,12 @@ _RATING_WEIGHTS = {2: 2.0, 1: 1.0, -1: -1.0}
 
 _MAX_DIGEST_ROWS = 300   # cap the LLM prompt size; far above any realistic rated-track count
 
+# Recency decay floor: even a very old rating keeps at least this fraction of its weight, so a
+# hard-won 👎 never fully vanishes — the mainstream guard (discover._mainstream_guard) leans on old
+# downvote signal. Also the semantics for an *undated* rating (feedback_at IS NULL): all ~270
+# ratings predating the `feedback_at` column are treated as oldest = floor, never zero.
+_DECAY_FLOOR = 0.25
+
 
 def _norm(name: str | None) -> str:
     """Collapse whitespace + casefold — the form weights are keyed by (matches discover._norm)."""
@@ -58,11 +65,17 @@ def _decode_list(blob: str | None) -> list[str]:
 
 
 def _gather_rated(conn) -> list[dict]:
-    """Rated tracks (🔥/👍/👎), newest first, capped — the raw material for both build paths."""
+    """Rated tracks (🔥/👍/👎), newest-*rated* first, capped — the raw material for both build paths.
+
+    Ordering is by `feedback_at` (when the rating was set), NOT `id` (ingest order): a months-old
+    upload rated yesterday is *recent* taste signal, and must not be truncated by the row cap the way
+    `id DESC` would. `feedback_at DESC` puts freshly-rated rows first; SQLite sorts NULLs last under
+    DESC, so undated ratings (predating the column) fall to the oldest end, with `id DESC` breaking
+    ties and ordering the NULL block. The decay in `_deterministic_profile` reads `feedback_at`."""
     rows = conn.execute(
-        "SELECT feedback, artist, genre, subgenre, mood, lastfm_tags, reason_tags, notes "
+        "SELECT feedback, feedback_at, artist, genre, subgenre, mood, lastfm_tags, reason_tags, notes "
         "FROM tracks WHERE feedback IN (-1, 1, 2) "
-        "ORDER BY id DESC LIMIT ?",
+        "ORDER BY feedback_at DESC, id DESC LIMIT ?",
         (_MAX_DIGEST_ROWS,),
     ).fetchall()
     return [dict(r) for r in rows]
@@ -73,19 +86,56 @@ def _track_tags(row: dict) -> list[str]:
     return _decode_list(row["lastfm_tags"]) + [row["subgenre"], row["genre"], row["mood"]]
 
 
-def _deterministic_profile(rows: list[dict]) -> TasteProfile:
+def _parse_iso(ts: str | None) -> datetime | None:
+    """Parse a stored UTC-ISO `feedback_at`; None/garbage → None (caller applies the NULL policy)."""
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts)
+    except (ValueError, TypeError):
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
+def _decay_weight(feedback_at: str | None, now: datetime, halflife_days: float | None) -> float:
+    """Recency multiplier in [_DECAY_FLOOR, 1.0] for a rating set at `feedback_at`.
+
+    A rating `halflife_days` old counts half as much as a fresh one (`0.5 ** (age / halflife)`),
+    floored at `_DECAY_FLOOR` so old signal (esp. a 👎) never fully vanishes. `halflife_days` falsy
+    (0/None) disables decay → 1.0 for everything. **NULL policy:** an undated rating (feedback_at
+    NULL — every rating predating the column) is treated as *oldest* and pinned to the floor, not
+    given full weight; when the whole set is undated this scales every row uniformly and normalizes
+    away (identical to no decay), and as fresh dated ratings accrue the undated ones fade to the
+    floor — taste-drift tracking without a fabricated backfill date."""
+    if not halflife_days or halflife_days <= 0:
+        return 1.0
+    ts = _parse_iso(feedback_at)
+    if ts is None:
+        return _DECAY_FLOOR
+    age_days = (now - ts).total_seconds() / 86400.0
+    if age_days <= 0:
+        return 1.0
+    return max(_DECAY_FLOOR, 0.5 ** (age_days / halflife_days))
+
+
+def _deterministic_profile(
+    rows: list[dict], *, halflife_days: float | None = None, now: datetime | None = None
+) -> TasteProfile:
     """The floor: a signed tag/artist vector aggregated straight from ratings, no LLM.
 
-    Each rated track adds its rating weight (🔥+2 / 👍+1 / 👎−1) to every tag token it carries and
-    to its artist. The two vectors are independently normalized to [-1, 1] (divide by the max
-    absolute weight) so they share the LLM output's scale, and a short prose summary is templated
-    from the strongest positives/negatives."""
+    Each rated track adds its rating weight (🔥+2 / 👍+1 / 👎−1), scaled by a recency decay on
+    `feedback_at` (see `_decay_weight`; `halflife_days` falsy = no decay), to every tag token it
+    carries and to its artist. The two vectors are independently normalized to [-1, 1] (divide by
+    the max absolute weight) so they share the LLM output's scale, and a short prose summary is
+    templated from the strongest positives/negatives."""
+    now = now or datetime.now(timezone.utc)
     tag_acc: Counter[str] = Counter()
     artist_acc: Counter[str] = Counter()
     for row in rows:
-        w = _RATING_WEIGHTS.get(row["feedback"])
-        if w is None:
+        base = _RATING_WEIGHTS.get(row["feedback"])
+        if base is None:
             continue
+        w = base * _decay_weight(row.get("feedback_at"), now, halflife_days)
         for tag in _track_tags(row):
             key = _norm(tag)
             if key:
@@ -181,7 +231,7 @@ def build_profile(
     if not rows:
         profile = TasteProfile()
     else:
-        floor = _deterministic_profile(rows)
+        floor = _deterministic_profile(rows, halflife_days=cfg.discovery.taste_halflife_days)
         profile = floor
         if cfg.llm.base_url:
             try:

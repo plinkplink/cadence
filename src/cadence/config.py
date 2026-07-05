@@ -140,6 +140,7 @@ class Discovery:
     num_tag_seeds: int          # how many top liked tags to expand per refill
     tag_blocklist: tuple[str, ...]  # tags to never browse (the mainstream guard, tag analogue)
     profile_refresh_every_n: int    # rebuild the R4a taste profile after this many new ratings
+    taste_halflife_days: float      # recency half-life for rating weight in the taste profile (0 = no decay)
     # R4b candidate ranking (additive; all defaulted). The score is
     #   Σ tag_weight(candidate tags) + artist_weight(artist) + harmonic-fit + novelty,
     # so the two bonuses below are weights on top of the (already-[-1,1]) taste terms.
@@ -337,6 +338,7 @@ def from_dict(data: dict) -> Config:
                 str(t).strip().lower() for t in disc.get("tag_blocklist", []) if str(t).strip()
             ),
             profile_refresh_every_n=int(disc.get("profile_refresh_every_n", 10)),
+            taste_halflife_days=float(disc.get("taste_halflife_days", 180)),
             harmonic_bonus=float(disc.get("harmonic_bonus", 1.0)),
             novelty_bonus=float(disc.get("novelty_bonus", 0.5)),
             score_floor=float(disc.get("score_floor", 0.0)),

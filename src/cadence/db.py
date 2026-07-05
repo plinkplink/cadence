@@ -72,6 +72,12 @@ CREATE TABLE IF NOT EXISTS tracks (
     -- collision does; a human confirms it.
     acoustid_fingerprint TEXT,
     dup_review        INTEGER,
+    -- Roadmap #3 rating timestamps + recency decay (additive). `feedback_at` is the UTC-ISO instant
+    -- the current `feedback` value was set/changed (NULL = unrated, or a rating from before this
+    -- column existed). It is the recency signal the taste profile decays on — `updated_at` is NOT
+    -- rating time (feedback never bumps it, or a device re-bake would fire), and `id` is only ingest
+    -- order. The feedback endpoint stamps it WITHOUT bumping `updated_at`.
+    feedback_at       TEXT,
     FOREIGN KEY (playlist_id) REFERENCES playlists(id)
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_status ON tracks(status);
@@ -193,6 +199,9 @@ class Database:
         # stays the dedup done-flag; these only ever get *populated* alongside it.
         "acoustid_fingerprint": "TEXT",
         "dup_review": "INTEGER",
+        # Roadmap #3 rating recency (see SCHEMA above). Nullable — existing ratings backfill to NULL
+        # (undated), which the taste decay treats as oldest (floor weight, never zero).
+        "feedback_at": "TEXT",
     }
 
     @classmethod
