@@ -181,6 +181,19 @@ class Trim:
 
 
 @dataclass(frozen=True)
+class Dedup:
+    """Content-dedup escalation knobs (§8 P2 deferred). Tier 1 (exact normalized tag key) is
+    unconditional and has no threshold. The two tiers below are conservative because a false
+    positive silently pulls a track off the device (an auto-demote) or nags the user (a review
+    flag). Both thresholds default HIGH."""
+    fuzzy_enabled: bool          # rapidfuzz near-match layer (pure-python; always available)
+    fuzzy_threshold: float       # rapidfuzz WRatio [0..100] over the "artist title" key; ≥ ⇒ flag
+    acoustic_enabled: bool       # Chromaprint layer (only bites when the `fpcalc` binary is present)
+    acoustic_threshold: float    # bit-match [0..1] of the two prints; ≥ ⇒ auto-demote (audio proof)
+    acoustic_length_sec: int     # seconds of audio fpcalc analyses (bounds print size & runtime)
+
+
+@dataclass(frozen=True)
 class Config:
     paths: Paths
     download: Download
@@ -194,6 +207,7 @@ class Config:
     loudness: Loudness
     art: Art
     trim: Trim
+    dedup: Dedup
 
 
 def from_dict(data: dict) -> Config:
@@ -210,6 +224,7 @@ def from_dict(data: dict) -> Config:
     loud = data.get("loudness", {})
     art = data.get("art", {})
     trim = data.get("trim", {})
+    dedup = data.get("dedup", {})
 
     transcode = dl.get("transcode", "native")
     if transcode not in ("native", "mp3"):
@@ -300,6 +315,13 @@ def from_dict(data: dict) -> Config:
         trim=Trim(
             silence_threshold_db=float(trim.get("silence_threshold_db", -50)),
             min_silence_sec=float(trim.get("min_silence_sec", 0.5)),
+        ),
+        dedup=Dedup(
+            fuzzy_enabled=bool(dedup.get("fuzzy_enabled", True)),
+            fuzzy_threshold=float(dedup.get("fuzzy_threshold", 92.0)),
+            acoustic_enabled=bool(dedup.get("acoustic_enabled", True)),
+            acoustic_threshold=float(dedup.get("acoustic_threshold", 0.90)),
+            acoustic_length_sec=int(dedup.get("acoustic_length_sec", 120)),
         ),
     )
 

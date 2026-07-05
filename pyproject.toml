@@ -11,6 +11,7 @@ dependencies = [
     "httpx>=0.27",            # LLM librarian client (Ollama, OpenAI-compatible); also TestClient transport
     "librosa>=0.10",          # BPM detection (§5 primary)
     "mutagen>=1.47",          # embed cleaned tags across opus/m4a/mp3 containers
+    "rapidfuzz>=3.0",         # pure-python fuzzy near-match for the middle dedup tier (no fpcalc needed)
 ]
 
 [project.scripts]
