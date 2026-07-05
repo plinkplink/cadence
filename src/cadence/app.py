@@ -93,26 +93,46 @@ def _shape(track: dict) -> dict:
     return track
 
 
-def _attach_score_why(conn, tracks: list[dict]) -> None:
+def _attach_score_why(conn, tracks: list[dict], cfg=None) -> None:
     """Attach the derived `score_why` line to any scored row, in place (R4b).
 
     Read-only, like `library_bytes`; never stored. The live taste profile is loaded once and
     only when at least one row carries a non-null `candidate_score` (an audition the worker has
-    enriched + ranked) — a manual/promoted track with a null score gets nothing.
+    enriched + ranked) — a manual/promoted track with a null score gets nothing. When the roadmap #4
+    graph term is enabled (`[discovery].graph_bonus > 0`) the Last.fm similar-cache is loaded once so
+    the explain line can name the liked artist whose neighbourhood a cold candidate sits in.
     """
     if not any(t.get("candidate_score") is not None for t in tracks):
         return
     profile = taste.load_profile(conn)
+    aw = profile.get("artist_weights", {})
+    # Roadmap #4: the graph-affinity explain line ("in the neighbourhood of <liked artist>"), only
+    # when the term is enabled. The cache + a norm→display map for the liked seeds are built once.
+    graph_on = bool(cfg and cfg.discovery.graph_bonus > 0)
+    similar_cache = discover.load_similar_cache(conn) if graph_on else {}
+    seed_display = {}
+    if graph_on:
+        for r in conn.execute(
+            "SELECT DISTINCT artist FROM tracks WHERE feedback IN (1, 2) "
+            "AND artist IS NOT NULL AND TRIM(artist) != ''"
+        ):
+            seed_display[discover._norm(r["artist"])] = r["artist"]
     # Roadmap #1: translate the raw score through the stored calibration to a decile-style label
     # ("≈ top-decile match"). Additive — the raw `candidate_score` is still returned untouched.
     calibration = eval.load_eval(conn)["calibration"]
     for t in tracks:
         if t.get("candidate_score") is not None:
+            neighbourhood = None
+            if graph_on:
+                seed = discover.top_neighbour_seed(similar_cache, aw, t.get("artist"))
+                if seed:
+                    neighbourhood = seed_display.get(seed, seed)
             t["score_why"] = discover.explain(
                 tags=(t.get("lastfm_tags") or []) + [t.get("subgenre"), t.get("genre"),
                                                       t.get("mood")],
                 artist=t.get("artist"),
                 profile=profile,
+                neighbourhood=neighbourhood,
             )
             t["score_label"] = eval.score_label(t.get("candidate_score"), calibration)
 
@@ -340,7 +360,7 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         ).fetchall()
         # R4b: attach a derived "why" line to scored (audition) rows from the live taste profile.
         shaped = [_shape(dict(r)) for r in rows]
-        _attach_score_why(conn, shaped)
+        _attach_score_why(conn, shaped, cfg)
         return {"tracks": shaped, "total": total}
 
     @app.get("/api/tracks/{track_id}")
@@ -354,7 +374,7 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
             raise HTTPException(status_code=404, detail=f"no track with id {track_id}")
         # The editor modal's "why this track" panel needs the same derived score_why the list shows.
         shaped = _shape(dict(row))
-        _attach_score_why(conn, [shaped])
+        _attach_score_why(conn, [shaped], cfg)
         return shaped
 
     @app.post("/api/tracks/{track_id}/feedback")

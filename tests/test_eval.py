@@ -87,6 +87,23 @@ def test_loo_context_bands_exclude_held_out_bpm(cfg):
     assert score == 0.0     # empty profile + empty bands + no novelty ⇒ nothing to score
 
 
+def test_loo_excludes_held_out_row_from_graph_affinity(cfg):
+    # Roadmap #4 leakage guard: the held-out row's own rating must not build the affinity map that
+    # scores it. Noisia (a cache seed) is rated once; its neighbour "Neighbour X" is a second track.
+    # Holding out Noisia leaves an "others" set with no Noisia weight, so its similar list propagates
+    # *nothing* to Neighbour X — the held row can't seed its own neighbourhood.
+    cfg = dataclasses.replace(cfg, discovery=dataclasses.replace(cfg.discovery, graph_bonus=1.0))
+    cache = {"noisia": ["Neighbour X"]}
+    others_without_noisia = [_row(1, artist="Neighbour X", subgenre="dnb")]
+    ctx_held = backtest._loo_context(others_without_noisia, cfg, cache)
+    assert ctx_held.neighbor_affinity.get("neighbour x", 0.0) == 0.0   # no leak: Noisia excluded
+
+    # Counterpart: with Noisia present in "others", its similar list legitimately lifts the neighbour.
+    others_with_noisia = others_without_noisia + [_row(2, artist="Noisia", subgenre="dnb")]
+    ctx_seen = backtest._loo_context(others_with_noisia, cfg, cache)
+    assert ctx_seen.neighbor_affinity.get("neighbour x", 0.0) > 0.0
+
+
 # ---- calibration ------------------------------------------------------------
 
 
