@@ -118,6 +118,21 @@
         <span id="taste-status" class="muted"></span>
       </div>
 
+      <h3>Monitored playlists <span class="muted">(auto-enqueues new videos from your own YouTube playlists)</span></h3>
+      <p class="muted">Paste a playlist URL (or its <code>list=</code> id). The worker periodically
+        diffs each enabled playlist against what you already have and downloads only the new tracks.</p>
+      <div class="filters">
+        <input id="mon-url" type="text" placeholder="https://www.youtube.com/playlist?list=…">
+        <input id="mon-name" type="text" placeholder="name (optional)">
+        <button id="mon-add">Add</button>
+        <button id="mon-check" class="secondary" title="Check all enabled playlists for new videos now">↻ Check now</button>
+        <span id="mon-status" class="muted"></span>
+      </div>
+      <table id="mon-table">
+        <thead><tr><th>Name</th><th>Playlist id</th><th>Last checked</th><th>Enabled</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+
       <h3>Librarian system prompt <span id="prompt-default" class="muted"></span></h3>
       <p class="muted">Affects tracks cleaned <em>after</em> you save — already-tagged tracks are not re-run.</p>
       <textarea id="prompt-text" rows="12"></textarea>

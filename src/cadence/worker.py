@@ -34,7 +34,7 @@ import time
 from datetime import datetime, timezone
 from typing import Callable
 
-from . import art, dedup, discover, lastfm, librarian, pipeline, taste
+from . import art, dedup, discover, lastfm, librarian, monitor, pipeline, taste
 from .config import Config
 from .db import Database, get_setting, set_setting
 from .librarian import Characterization, TagSet
@@ -91,6 +91,7 @@ class Worker:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_refill_at: float | None = None  # monotonic clock of the last auto-refill
+        self._last_monitor_at: float | None = None  # monotonic clock of the last playlist check
 
     # ---- lifecycle ----------------------------------------------------------
 
@@ -151,6 +152,8 @@ class Worker:
         if self._maybe_refresh_taste_profile():
             return True
         if self._maybe_score_auditions():
+            return True
+        if self._maybe_check_playlists():
             return True
         return self._maybe_refill_auditions()
 
@@ -213,6 +216,28 @@ class Worker:
             result = discover.refill_auditions(self.db, self.cfg)
         except Exception:  # discovery is best-effort — a failure must never kill the worker
             log.exception("audition auto-refill failed")
+            return False
+        return result.enqueued > 0
+
+    def _maybe_check_playlists(self) -> bool:
+        """Diff enabled monitored playlists against the archive and enqueue the delta (Phase 4).
+
+        Idle-tier only (the user's own playlists aren't time-critical). A cheap monotonic throttle
+        keeps the pass from re-querying the DB / reading the archive every idle wakeup; the *real*
+        per-playlist cooldown is the persistent `last_checked_at` inside `check_playlists`, so it
+        survives restarts. Best-effort: a failure must never kill the worker. Returns True iff it
+        enqueued something (so the loop comes back around to drain the new downloads)."""
+        m = self.cfg.monitor
+        if not m.enabled:
+            return False
+        now = time.monotonic()
+        if self._last_monitor_at is not None and now - self._last_monitor_at < m.interval_sec:
+            return False
+        self._last_monitor_at = now
+        try:
+            result = monitor.check_playlists(self.db, self.cfg)
+        except Exception:  # monitoring is best-effort — a failure must never kill the worker
+            log.exception("playlist monitor check failed")
             return False
         return result.enqueued > 0
 

@@ -66,6 +66,7 @@ main { padding: 16px; }
 .tab.active { display: block; }
 
 .muted { color: var(--muted); }
+.mono { font-family: ui-monospace, monospace; font-size: 0.85em; color: var(--muted); }
 .err { color: var(--err); }
 
 /* Queue read-out (compact, lives in the header to the right of the nav) */
