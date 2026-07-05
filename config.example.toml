@@ -54,6 +54,14 @@ tag_seeding    = true       # enable the tag source (top tracks of your most-lik
 num_tag_seeds  = 6          # how many top liked tags to expand per refill
 tag_blocklist  = []         # tags to never browse, e.g. ["pop", "mainstream"] (the guard, tag side)
 
+[monitor]
+# Phase 4 playlist monitoring (your OWN playlists only). When enabled, the worker periodically
+# diffs each playlist you register in the dashboard (Settings → Monitored playlists) against the
+# download-archive above and enqueues only the new videos — ordinary manual-kind ingest. Off by
+# default. Add/enable/disable playlists from the dashboard; there is no config list of playlists.
+enabled      = false
+interval_sec = 21600        # per-playlist cooldown: re-check a playlist at most this often (6 h)
+
 [bpm]
 default_band = [165, 175]  # running cadence target (Phase 2)
 # Playlist-builder band presets (R5). Each is a stride→BPM zone from the discovery plan's Part A1.

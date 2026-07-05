@@ -128,6 +128,20 @@ class Discovery:
 
 
 @dataclass(frozen=True)
+class Monitor:
+    """Phase-4 playlist monitoring: periodically diff each *enabled* YouTube playlist against the
+    download-archive and enqueue the delta through the single enqueue path (§11 / §8 P4).
+
+    `enabled` gates the worker idle-pass entirely (off by default — the user opts in per install).
+    `interval_sec` is the per-playlist cooldown: the worker won't re-expand a playlist until this
+    has elapsed since its `last_checked_at` (the persistent stamp), the backstop against hammering
+    yt-dlp/Last.fm — mirrors the R3 audition auto-refill `cooldown_sec`.
+    """
+    enabled: bool
+    interval_sec: float
+
+
+@dataclass(frozen=True)
 class BandPreset:
     name: str           # label shown in the builder dropdown
     bpm_min: int
@@ -189,6 +203,7 @@ class Config:
     llm: LLM
     lastfm: LastFM
     discovery: Discovery
+    monitor: Monitor
     bpm: BPM
     device: Device
     loudness: Loudness
@@ -205,6 +220,7 @@ def from_dict(data: dict) -> Config:
     llm = data.get("llm", {})
     lastfm = data.get("lastfm", {})
     disc = data.get("discovery", {})
+    mon = data.get("monitor", {})
     bpm = data.get("bpm", {})
     dev = data.get("device", {})
     loud = data.get("loudness", {})
@@ -280,6 +296,10 @@ def from_dict(data: dict) -> Config:
             harmonic_bonus=float(disc.get("harmonic_bonus", 1.0)),
             novelty_bonus=float(disc.get("novelty_bonus", 0.5)),
             score_floor=float(disc.get("score_floor", 0.0)),
+        ),
+        monitor=Monitor(
+            enabled=bool(mon.get("enabled", False)),
+            interval_sec=float(mon.get("interval_sec", 21600)),  # 6 h between playlist checks
         ),
         bpm=BPM(default_band=(int(band[0]), int(band[1])), presets=presets),
         device=Device(

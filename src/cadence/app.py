@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import art, dedup, discover, librarian, pipeline, playlist, sync, taste
+from . import art, dedup, discover, librarian, monitor, pipeline, playlist, sync, taste
 from .config import Config, load_config
 from .db import Database, get_setting, set_setting
 from .enqueue import enqueue
@@ -161,6 +161,15 @@ class SavePlaylistRequest(BaseModel):
     bpm_max: float
     target_min: float
     youtube_ids: list[str]
+
+
+class MonitorAddRequest(BaseModel):
+    url: str                    # a playlist URL (…list=<id>) or a bare playlist id
+    name: str | None = None
+
+
+class MonitorEnableRequest(BaseModel):
+    enabled: bool
 
 
 def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> FastAPI:
@@ -655,6 +664,55 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail=f"no playlist with id {playlist_id}")
         return {"deleted": playlist_id}
+
+    # ---- monitored playlists (Phase 4 playlist monitoring; writes the `playlists` table) ----
+
+    @app.get("/api/monitor/playlists")
+    def list_monitored():
+        return {"playlists": monitor.list_playlists(db)}
+
+    @app.post("/api/monitor/playlists")
+    def add_monitored(req: MonitorAddRequest):
+        """Register (or re-enable) a YouTube playlist to monitor.
+
+        Accepts a playlist URL (`…list=<id>`) or a bare playlist id. The worker's idle pass diffs it
+        against the download-archive on the configured interval and enqueues new videos; you can also
+        force a check now via `POST /api/monitor/check`."""
+        playlist_id = monitor.extract_playlist_id(req.url)
+        if not playlist_id:
+            raise HTTPException(status_code=400,
+                                detail=f"could not extract a playlist id from {req.url!r}")
+        name = (req.name or "").strip() or None
+        return monitor.add_playlist(db, playlist_id, name)
+
+    @app.patch("/api/monitor/playlists/{playlist_id}")
+    def enable_monitored(playlist_id: int, req: MonitorEnableRequest):
+        if not monitor.set_enabled(db, playlist_id, req.enabled):
+            raise HTTPException(status_code=404, detail=f"no monitored playlist {playlist_id}")
+        return {"id": playlist_id, "enabled": req.enabled}
+
+    @app.delete("/api/monitor/playlists/{playlist_id}")
+    def delete_monitored(playlist_id: int):
+        if not monitor.delete_playlist(db, playlist_id):
+            raise HTTPException(status_code=404, detail=f"no monitored playlist {playlist_id}")
+        return {"deleted": playlist_id}
+
+    @app.post("/api/monitor/check")
+    def check_monitored():
+        """Force a monitoring pass now (parallels the audition "Refill" button).
+
+        503 when monitoring is disabled. Sync `def`, so the blocking yt-dlp expand runs in the
+        threadpool (like `/enqueue_playlist`). `force` bypasses the per-playlist cooldown so every
+        enabled playlist is checked now; notifies the worker so the freshly-enqueued downloads drain
+        immediately."""
+        if not cfg.monitor.enabled:
+            raise HTTPException(
+                status_code=503,
+                detail="playlist monitoring is disabled (set [monitor].enabled)",
+            )
+        result = monitor.check_playlists(db, cfg, force=True)
+        worker.notify()
+        return result.as_dict()
 
     @app.get("/api/settings/librarian-prompt")
     def get_librarian_prompt():

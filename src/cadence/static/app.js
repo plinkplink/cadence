@@ -95,7 +95,7 @@ $$('#tabs button').forEach((btn) => btn.addEventListener('click', () => {
   if (tab === 'library') loadLibrary();
   if (tab === 'audition') loadAuditions();
   if (tab === 'playlist') { if (!bandPresets.length) loadPresets(); loadSaved(); }
-  if (tab === 'settings') { loadPrompt(); loadTaste(); }
+  if (tab === 'settings') { loadPrompt(); loadTaste(); loadMonitor(); }
 }));
 
 // --- queue (compact header read-out, auto-refreshed) -------------------------
@@ -702,6 +702,73 @@ $('#taste-rebuild').addEventListener('click', async () => {
     toast('taste profile rebuilt');
     loadTaste();
   } catch (e) { $('#taste-status').textContent = ''; toast(`taste: ${e.message}`, true); }
+});
+
+// --- settings: monitored playlists (Phase 4 playlist monitoring) -------------
+
+function fmtWhen(iso) {
+  if (!iso) return 'never';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? esc(iso) : d.toLocaleString();
+}
+
+async function loadMonitor() {
+  try {
+    const data = await api('/api/monitor/playlists');
+    $('#mon-table tbody').innerHTML = data.playlists.map((p) => `
+      <tr>
+        <td>${esc(p.name || '—')}</td>
+        <td class="mono">${esc(p.youtube_playlist_id)}</td>
+        <td class="muted">${fmtWhen(p.last_checked_at)}</td>
+        <td><label class="check"><input type="checkbox" data-mon-en="${p.id}"${p.enabled ? ' checked' : ''}> on</label></td>
+        <td><button data-mon-del="${p.id}" class="secondary">delete</button></td>
+      </tr>`).join('') ||
+      '<tr><td colspan="5" class="muted">No monitored playlists yet.</td></tr>';
+    $$('#mon-table [data-mon-en]').forEach((c) => c.addEventListener('change', async () => {
+      try {
+        await api(`/api/monitor/playlists/${c.dataset.monEn}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: c.checked }),
+        });
+        toast(c.checked ? 'monitoring enabled' : 'monitoring paused');
+      } catch (e) { toast(`monitor: ${e.message}`, true); loadMonitor(); }
+    }));
+    $$('#mon-table [data-mon-del]').forEach((b) => b.addEventListener('click', async () => {
+      if (!(await confirmDialog({ title: 'Stop monitoring?',
+        message: 'Remove this playlist from monitoring? Tracks already downloaded stay in your library.',
+        okLabel: 'Remove', danger: true }))) return;
+      try { await api(`/api/monitor/playlists/${b.dataset.monDel}`, { method: 'DELETE' }); loadMonitor(); toast('removed'); }
+      catch (e) { toast(`monitor: ${e.message}`, true); }
+    }));
+  } catch (e) { toast(`monitor: ${e.message}`, true); }
+}
+
+$('#mon-add').addEventListener('click', async () => {
+  const url = $('#mon-url').value.trim();
+  if (!url) { toast('paste a playlist URL or id first', true); return; }
+  try {
+    await api('/api/monitor/playlists', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, name: $('#mon-name').value.trim() || null }),
+    });
+    $('#mon-url').value = ''; $('#mon-name').value = '';
+    toast('playlist added');
+    loadMonitor();
+  } catch (e) { toast(`add: ${e.message}`, true); }
+});
+
+$('#mon-check').addEventListener('click', async () => {
+  const btn = $('#mon-check');
+  btn.disabled = true; btn.textContent = '↻ Checking…';
+  try {
+    const r = await api('/api/monitor/check', { method: 'POST' });
+    toast(`checked ${r.checked} playlist(s): +${r.enqueued} new track(s)`);
+    loadMonitor();
+    loadQueue();
+  } catch (e) { toast(`check: ${e.message}`, true); }
+  finally { btn.disabled = false; btn.textContent = '↻ Check now'; }
 });
 
 // --- settings: librarian prompt ---------------------------------------------

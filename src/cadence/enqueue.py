@@ -44,6 +44,7 @@ def enqueue(
     discovered_via: str | None = None,
     artist: str | None = None,
     title: str | None = None,
+    playlist_id: int | None = None,
 ) -> dict:
     """Insert a queued track for `url` (idempotent on youtube_id). Returns {id, status, youtube_id}.
 
@@ -60,6 +61,10 @@ def enqueue(
     skip its LLM title-parse (which often mangles the bare song titles of '– Topic' auto-uploads
     into an empty artist) and use the canonical names directly. Manual enqueue leaves them null and
     the LLM librarian derives them from the YouTube title as before.
+
+    `playlist_id` links the row to the §6 `playlists` monitoring source (the playlist-monitor
+    ingest path uses it for provenance). Set on INSERT only, like the other provenance fields — a
+    track already in the library keeps its original link when a monitored playlist re-surfaces it.
     """
     youtube_id = extract_youtube_id(url)
     if youtube_id is None:
@@ -71,12 +76,12 @@ def enqueue(
         """
         INSERT INTO tracks
             (youtube_id, source_url, raw_title, artist, title, source_kind, discovered_via,
-             status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+             playlist_id, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
         ON CONFLICT(youtube_id) DO NOTHING
         """,
         (youtube_id, url, "", (artist or "").strip() or None, (title or "").strip() or None,
-         source_kind, discovered_via, now, now),
+         source_kind, discovered_via, playlist_id, now, now),
     )
     conn.commit()
 
