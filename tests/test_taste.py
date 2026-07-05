@@ -22,14 +22,14 @@ from cadence.worker import Worker
 
 
 def _rate(db, *, youtube_id, feedback, artist=None, genre=None, subgenre=None,
-          mood=None, lastfm_tags=None, notes=None, reason_tags=None):
+          mood=None, lastfm_tags=None, notes=None, reason_tags=None, feedback_at=None):
     now = "2026-01-01T00:00:00+00:00"
     db.conn().execute(
-        "INSERT INTO tracks (youtube_id, source_url, raw_title, artist, feedback, genre, "
+        "INSERT INTO tracks (youtube_id, source_url, raw_title, artist, feedback, feedback_at, genre, "
         "subgenre, mood, lastfm_tags, notes, reason_tags, status, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)",
-        (youtube_id, f"https://y/{youtube_id}", "raw", artist, feedback, genre, subgenre, mood,
-         json.dumps(lastfm_tags) if lastfm_tags else None, notes,
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)",
+        (youtube_id, f"https://y/{youtube_id}", "raw", artist, feedback, feedback_at, genre,
+         subgenre, mood, json.dumps(lastfm_tags) if lastfm_tags else None, notes,
          json.dumps(reason_tags) if reason_tags else None, now, now),
     )
     db.conn().commit()
@@ -108,6 +108,78 @@ def test_load_profile_defaults_on_fresh_db(db):
     loaded = taste.load_profile(db.conn())
     assert loaded["has_profile"] is False
     assert loaded["tag_weights"] == {} and loaded["ratings_since_profile"] == 0
+
+
+# ---- roadmap #3: rating recency decay ---------------------------------------
+
+from datetime import datetime, timedelta, timezone
+
+
+def _iso(days_ago: float) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
+
+
+def test_decay_weight_halflife_and_floor():
+    now = datetime.now(timezone.utc)
+    fresh = now.isoformat()
+    # A fresh rating is undecayed; one half-life old is ~0.5; a very old one is pinned to the floor.
+    assert taste._decay_weight(fresh, now, 180) == pytest.approx(1.0, abs=1e-6)
+    assert taste._decay_weight(_iso(180), now, 180) == pytest.approx(0.5, abs=1e-3)
+    assert taste._decay_weight(_iso(3650), now, 180) == taste._DECAY_FLOOR  # floored, never zero
+    # halflife 0/None disables decay entirely (weight 1.0 regardless of age).
+    assert taste._decay_weight(_iso(3650), now, 0) == 1.0
+    assert taste._decay_weight(_iso(3650), now, None) == 1.0
+
+
+def test_decay_weight_null_feedback_at_is_floor_not_full():
+    # NULL policy: an undated rating is treated as *oldest* (floor), not given full weight.
+    now = datetime.now(timezone.utc)
+    assert taste._decay_weight(None, now, 180) == taste._DECAY_FLOOR
+    # ...unless decay is disabled, where nothing decays.
+    assert taste._decay_weight(None, now, 0) == 1.0
+
+
+def test_gather_rated_orders_by_feedback_at_not_id(db):
+    # Insert in id order that is the REVERSE of rating recency: the oldest-rated row gets the
+    # highest id, an undated row sits in the middle. _gather_rated must return newest-*rated* first
+    # (feedback_at DESC), NULLs last, regardless of id — the ordering-bug fix.
+    _rate(db, youtube_id="old_rated", feedback=1, artist="Old", feedback_at=_iso(300))
+    _rate(db, youtube_id="undated", feedback=1, artist="Undated", feedback_at=None)
+    _rate(db, youtube_id="fresh_rated", feedback=1, artist="Fresh", feedback_at=_iso(1))
+    rows = taste._gather_rated(db.conn())
+    assert [r["artist"] for r in rows] == ["Fresh", "Old", "Undated"]
+
+
+def test_deterministic_profile_decay_downweights_old_signal(db):
+    # A fresh 🔥 on `alpha` and a very old 🔥 on `beta`. With decay on, alpha out-weighs beta; the
+    # floor keeps beta well above zero (old signal survives).
+    _rate(db, youtube_id="a", feedback=2, subgenre="alpha", feedback_at=_iso(1))
+    _rate(db, youtube_id="b", feedback=2, subgenre="beta", feedback_at=_iso(2000))
+    rows = taste._gather_rated(db.conn())
+    prof = taste._deterministic_profile(rows, halflife_days=180)
+    assert prof.tag_weights["alpha"] == 1.0            # freshest → the peak
+    assert 0 < prof.tag_weights["beta"] < 1.0          # decayed but non-zero (floor holds)
+    assert prof.tag_weights["beta"] >= taste._DECAY_FLOOR
+    # With decay disabled the two equal-rating tags tie at the peak.
+    flat = taste._deterministic_profile(rows, halflife_days=0)
+    assert flat.tag_weights["alpha"] == 1.0 and flat.tag_weights["beta"] == 1.0
+
+
+def test_all_null_feedback_at_scales_uniformly_no_regression(db):
+    # NULL policy sanity: when EVERY rating is undated (the ~270 pre-column live ratings), decay
+    # scales all weights by the same floor and normalization cancels it — the profile (and thus the
+    # eval AUC) is identical to no-decay. This is why the backfill is a no-op today.
+    _rate(db, youtube_id="a", feedback=2, subgenre="dnb", artist="Noisia", feedback_at=None)
+    _rate(db, youtube_id="b", feedback=-1, subgenre="pop", artist="Popstar", feedback_at=None)
+    rows = taste._gather_rated(db.conn())
+    decayed = taste._deterministic_profile(rows, halflife_days=180)
+    flat = taste._deterministic_profile(rows, halflife_days=0)
+    assert decayed.tag_weights == flat.tag_weights
+    assert decayed.artist_weights == flat.artist_weights
+
+
+def test_taste_halflife_days_config_default(cfg):
+    assert cfg.discovery.taste_halflife_days == 180.0
 
 
 # ---- counter ----------------------------------------------------------------

@@ -75,6 +75,10 @@ tag_blocklist  = []         # tags to never browse, e.g. ["pop", "mainstream"] (
 # those neighbourhoods, so "near a liked artist" doesn't yet separate keeps from rejects. Re-back-test
 # and raise this once disliked artists gain similar-cache coverage (see the PR notes / PASSDOWN).
 graph_bonus    = 0.0        # weight of the Last.fm graph-affinity term (back-tested OFF; 0 disables)
+taste_halflife_days = 180   # recency half-life (days) for a rating's weight in the taste profile: a
+                            # rating this many days old counts half as much as a fresh one, so the
+                            # profile tracks taste drift. Floored at 0.25× (a hard-won 👎 never fully
+                            # vanishes — the mainstream guard leans on old downvotes). 0 disables decay.
 
 [monitor]
 # Phase 4 playlist monitoring (your OWN playlists only). When enabled, the worker periodically

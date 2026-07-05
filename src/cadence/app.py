@@ -405,7 +405,7 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         # Roadmap #2: read the provenance + candidate_score + prior rating BEFORE the update — the
         # promotion SQL below NULLs `candidate_score`, so the ledger snapshot must be captured now.
         row = conn.execute(
-            "SELECT source_kind, feedback, discovered_via, candidate_score, artist, title "
+            "SELECT source_kind, feedback, feedback_at, discovered_via, candidate_score, artist, title "
             "FROM tracks WHERE id = ?", (track_id,)
         ).fetchone()
         if row is None:
@@ -416,10 +416,21 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         # Promotion also nulls the candidate_score: a kept track joins the Library, where a stale
         # audition rank is meaningless (and would otherwise still draw a "why this track" panel).
         promo_sql = ", source_kind = 'manual', candidate_score = NULL" if promote else ""
+        # Roadmap #3: stamp `feedback_at` (UTC ISO) when the rating is set or changed — the recency
+        # signal the taste profile decays on. Clearing the rating (None) nulls it; re-submitting the
+        # *same* rating (e.g. only editing notes/chips) preserves the original stamp so a note edit
+        # doesn't reset the decay clock. This is metadata-only and must NOT touch `updated_at` — a
+        # bump would falsely mark the baked audio stale and trigger a device re-bake next sync.
+        if req.feedback is None:
+            feedback_at = None
+        elif req.feedback != row["feedback"] or row["feedback_at"] is None:
+            feedback_at = datetime.now(timezone.utc).isoformat()
+        else:
+            feedback_at = row["feedback_at"]
         conn.execute(
-            f"UPDATE tracks SET feedback = ?, reason_tags = ?, notes = ?{chars_reset}{promo_sql} "
-            "WHERE id = ?",
-            (req.feedback,
+            f"UPDATE tracks SET feedback = ?, feedback_at = ?, reason_tags = ?, notes = ?"
+            f"{chars_reset}{promo_sql} WHERE id = ?",
+            (req.feedback, feedback_at,
              json.dumps(req.reason_tags) if req.reason_tags else None,
              notes, track_id),
         )
