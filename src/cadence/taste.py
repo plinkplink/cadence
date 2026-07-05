@@ -42,6 +42,39 @@ COUNTER_KEY = "ratings_since_profile"
 # weighting and extends it with the 👎 negative the taste vector needs (the floor's whole job).
 _RATING_WEIGHTS = {2: 2.0, 1: 1.0, -1: -1.0}
 
+# --- Roadmap #7: reason chips as a signed taste signal -----------------------
+#
+# The reason chips are the *densest* per-interaction signal — a one-tap judgement about a specific
+# quality of the track — but until now only ``too_poppy`` did anything (the mainstream guard in
+# ``discover._blocked_artists``). This map is the single source of truth for the chip vocabulary:
+#   chip name → (polarity, matchable quality tokens)
+# where ``polarity`` is the chip's *inherent sentiment* about the quality it names (+1 = the listener
+# is praising that quality, −1 = criticising it) and the tokens are the crowd-tag / descriptor tokens
+# (`lastfm_tags`/`genre`/`subgenre`/`mood`, normalized the same way) that quality plausibly surfaces
+# as on a candidate. The keys MUST stay in sync with `REASON_TAGS` in `static/app.js`
+# (test_taste asserts this).
+#
+# A chip's contribution to the profile is ``polarity × |rating| × decay × chip_weight`` — the chip's
+# *own* sentiment, scaled by how strongly (🔥/👍/👎 magnitude) and how recently the listener felt it.
+# It rides the rating's magnitude, NOT its sign, so a chip is an absolute statement about the quality:
+# a 👍 flagged "too repetitive" STILL down-weights the ``repetitive`` token (the interesting case),
+# and a 👎 "too poppy" keeps pushing ``pop`` down — coherent with the mainstream guard rather than
+# fighting it (a rating-sign multiply would perversely up-weight ``pop`` on the 👎 that guard blocks).
+#
+# **Which chips realistically match crowd tags** (measured against the live library): ``too_poppy``
+# is the one with real teeth — ``pop`` is a common `lastfm_tags` token, so criticising it sharpens the
+# established pop-downweight. ``too_repetitive`` occasionally matches. ``great_highs`` /
+# ``buildup_too_long`` name production qualities with no crowd-tag counterpart, and ``wrong_energy``
+# is directionally ambiguous (too much *or* too little), so they carry no matchable token and
+# contribute profile signal only if a candidate ever literally carries that word — an accepted no-op.
+REASON_CHIPS: dict[str, tuple[int, tuple[str, ...]]] = {
+    "too_repetitive": (-1, ("repetitive",)),
+    "too_poppy": (-1, ("pop", "poppy")),
+    "great_highs": (+1, ("highs",)),
+    "buildup_too_long": (-1, ("buildup",)),
+    "wrong_energy": (-1, ()),
+}
+
 _MAX_DIGEST_ROWS = 300   # cap the LLM prompt size; far above any realistic rated-track count
 
 # Recency decay floor: even a very old rating keeps at least this fraction of its weight, so a
@@ -82,8 +115,32 @@ def _gather_rated(conn) -> list[dict]:
 
 
 def _track_tags(row: dict) -> list[str]:
-    """The tag tokens of one rated track: crowd tags + the LLM-inferred genre/subgenre/mood."""
+    """The tag tokens of one rated track: crowd tags + the LLM-inferred genre/subgenre/mood.
+
+    These ride the *signed* rating weight (a 👍's tags go up, a 👎's go down). Reason-chip quality
+    tokens are handled separately (`_chip_signal`) because a chip is an absolute statement about a
+    quality and must ride the rating *magnitude*, not its sign."""
     return _decode_list(row["lastfm_tags"]) + [row["subgenre"], row["genre"], row["mood"]]
+
+
+def _chip_signal(row: dict) -> list[tuple[str, int]]:
+    """Reason chips of one rated track as ``(quality token, polarity)`` pairs (roadmap #7).
+
+    Reads the row's `reason_tags`, keeps only the known chips in `REASON_CHIPS`, and expands each to
+    its matchable quality tokens with the chip's inherent polarity (+1 praise / −1 criticism).
+    Unknown / free-form reason_tags (the LLM distils notes into many one-off tags beyond the fixed UI
+    vocabulary) and chips with no crowd-tag counterpart are dropped — an unmapped chip is a graceful
+    no-op, not an error. The caller scales polarity by the rating magnitude, decay and chip weight."""
+    out: list[tuple[str, int]] = []
+    for chip in _decode_list(row.get("reason_tags")):
+        polarity, tokens = REASON_CHIPS.get(_norm(chip).replace(" ", "_"), (0, ()))
+        if not polarity:
+            continue
+        for tok in tokens:
+            key = _norm(tok)
+            if key:
+                out.append((key, polarity))
+    return out
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -119,7 +176,11 @@ def _decay_weight(feedback_at: str | None, now: datetime, halflife_days: float |
 
 
 def _deterministic_profile(
-    rows: list[dict], *, halflife_days: float | None = None, now: datetime | None = None
+    rows: list[dict],
+    *,
+    halflife_days: float | None = None,
+    now: datetime | None = None,
+    chip_weight: float = 1.0,
 ) -> TasteProfile:
     """The floor: a signed tag/artist vector aggregated straight from ratings, no LLM.
 
@@ -127,7 +188,12 @@ def _deterministic_profile(
     `feedback_at` (see `_decay_weight`; `halflife_days` falsy = no decay), to every tag token it
     carries and to its artist. The two vectors are independently normalized to [-1, 1] (divide by
     the max absolute weight) so they share the LLM output's scale, and a short prose summary is
-    templated from the strongest positives/negatives."""
+    templated from the strongest positives/negatives.
+
+    Roadmap #7: each reason chip (`_chip_signal`) additionally folds its quality tokens into the tag
+    vector with weight ``polarity × |rating| × decay × chip_weight`` — the chip's inherent sentiment,
+    scaled by the rating *magnitude* (not sign) so a 👍 "too repetitive" still down-weights
+    ``repetitive``. `chip_weight` (config, default 1.0) tunes / disables (0.0) the whole chip term."""
     now = now or datetime.now(timezone.utc)
     tag_acc: Counter[str] = Counter()
     artist_acc: Counter[str] = Counter()
@@ -135,11 +201,16 @@ def _deterministic_profile(
         base = _RATING_WEIGHTS.get(row["feedback"])
         if base is None:
             continue
-        w = base * _decay_weight(row.get("feedback_at"), now, halflife_days)
+        decay = _decay_weight(row.get("feedback_at"), now, halflife_days)
+        w = base * decay
         for tag in _track_tags(row):
             key = _norm(tag)
             if key:
                 tag_acc[key] += w
+        if chip_weight:
+            chip_mag = abs(base) * decay * chip_weight
+            for token, polarity in _chip_signal(row):
+                tag_acc[token] += polarity * chip_mag
         akey = _norm(row["artist"])
         if akey:
             artist_acc[akey] += w
@@ -231,7 +302,11 @@ def build_profile(
     if not rows:
         profile = TasteProfile()
     else:
-        floor = _deterministic_profile(rows, halflife_days=cfg.discovery.taste_halflife_days)
+        floor = _deterministic_profile(
+            rows,
+            halflife_days=cfg.discovery.taste_halflife_days,
+            chip_weight=cfg.discovery.chip_weight,
+        )
         profile = floor
         if cfg.llm.base_url:
             try:

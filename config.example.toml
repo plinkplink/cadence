@@ -79,6 +79,12 @@ taste_halflife_days = 180   # recency half-life (days) for a rating's weight in 
                             # rating this many days old counts half as much as a fresh one, so the
                             # profile tracks taste drift. Floored at 0.25× (a hard-won 👎 never fully
                             # vanishes — the mainstream guard leans on old downvotes). 0 disables decay.
+chip_weight    = 1.0        # roadmap #7: fold the reason chips (too_poppy / too_repetitive / …) into
+                            # the taste profile as a signed quality signal. Each chip contributes
+                            # polarity × |rating| × decay × chip_weight to the quality token(s) it
+                            # implies (e.g. too_poppy → down-weight the `pop` tag), riding the rating
+                            # magnitude not its sign, so a 👍 "too repetitive" still down-weights
+                            # `repetitive`. Back-tested; 0 disables the chip term entirely.
 
 [monitor]
 # Phase 4 playlist monitoring (your OWN playlists only). When enabled, the worker periodically

@@ -141,6 +141,7 @@ class Discovery:
     tag_blocklist: tuple[str, ...]  # tags to never browse (the mainstream guard, tag analogue)
     profile_refresh_every_n: int    # rebuild the R4a taste profile after this many new ratings
     taste_halflife_days: float      # recency half-life for rating weight in the taste profile (0 = no decay)
+    chip_weight: float              # roadmap #7 multiplier on reason-chip polarity signal (0 = disable chips)
     # R4b candidate ranking (additive; all defaulted). The score is
     #   Σ tag_weight(candidate tags) + artist_weight(artist) + harmonic-fit + novelty,
     # so the two bonuses below are weights on top of the (already-[-1,1]) taste terms.
@@ -340,6 +341,7 @@ def from_dict(data: dict) -> Config:
             ),
             profile_refresh_every_n=int(disc.get("profile_refresh_every_n", 10)),
             taste_halflife_days=float(disc.get("taste_halflife_days", 180)),
+            chip_weight=float(disc.get("chip_weight", 1.0)),
             harmonic_bonus=float(disc.get("harmonic_bonus", 1.0)),
             novelty_bonus=float(disc.get("novelty_bonus", 0.5)),
             graph_bonus=float(disc.get("graph_bonus", 0.0)),

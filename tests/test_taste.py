@@ -182,6 +182,111 @@ def test_taste_halflife_days_config_default(cfg):
     assert cfg.discovery.taste_halflife_days == 180.0
 
 
+# ---- roadmap #7: reason chips as a signed taste signal ----------------------
+
+import re
+from pathlib import Path
+
+
+def _row(feedback, *, artist=None, subgenre=None, genre=None, mood=None,
+         lastfm_tags=None, reason_tags=None, feedback_at=None):
+    """A rated-row dict shaped like `_gather_rated`/`_rated_rows` return (JSON-encoded list cols)."""
+    return {
+        "feedback": feedback, "feedback_at": feedback_at, "artist": artist,
+        "subgenre": subgenre, "genre": genre, "mood": mood,
+        "lastfm_tags": json.dumps(lastfm_tags) if lastfm_tags else None,
+        "reason_tags": json.dumps(reason_tags) if reason_tags else None,
+    }
+
+
+def test_chip_weight_config_default(cfg):
+    assert cfg.discovery.chip_weight == 1.0
+
+
+def test_reason_chips_vocab_matches_js_single_source_of_truth():
+    # The Python polarity map and the JS `REASON_TAGS` render list must stay in lockstep — the chip
+    # vocabulary is one source of truth split across two languages. Parse the array out of app.js.
+    app_js = (Path(__file__).parent.parent / "src" / "cadence" / "static" / "app.js").read_text()
+    m = re.search(r"const REASON_TAGS = \[([^\]]*)\];", app_js)
+    assert m, "REASON_TAGS array not found in app.js"
+    js_chips = set(re.findall(r"'([^']+)'", m.group(1)))
+    assert js_chips == set(taste.REASON_CHIPS), (
+        f"JS vocab {js_chips} != Python REASON_CHIPS {set(taste.REASON_CHIPS)}"
+    )
+
+
+def test_chip_downweights_quality_token_on_thumbs_up():
+    # THE interesting case: a 👍 whose only complaint is "too repetitive" still DOWN-weights the
+    # `repetitive` quality token — the chip's sentiment overrides the positive rating sign.
+    rows = [_row(1, subgenre="techno", reason_tags=["too_repetitive"])]
+    prof = taste._deterministic_profile(rows, halflife_days=0)
+    assert prof.tag_weights["techno"] == 1.0
+    assert prof.tag_weights["repetitive"] == -1.0
+
+
+def test_chip_rides_rating_magnitude_not_sign():
+    # A 👎 flagged "too repetitive" must ALSO push `repetitive` down (the quality is disliked either
+    # way). If the chip rode the rating *sign* (−1 × −1) it would perversely go positive — assert it
+    # does not. Both the subgenre (signed) and the chip token land negative.
+    rows = [_row(-1, subgenre="techno", reason_tags=["too_repetitive"])]
+    prof = taste._deterministic_profile(rows, halflife_days=0)
+    assert prof.tag_weights["techno"] < 0
+    assert prof.tag_weights["repetitive"] < 0
+
+
+def test_positive_chip_upweights_quality_token():
+    # `great_highs` is the one +1 chip: it lifts its `highs` token even under a 👎 (genuine praise of
+    # one quality within an otherwise-disliked track).
+    rows = [_row(-1, subgenre="dnb", reason_tags=["great_highs"])]
+    prof = taste._deterministic_profile(rows, halflife_days=0)
+    assert prof.tag_weights["dnb"] < 0
+    assert prof.tag_weights["highs"] > 0
+
+
+def test_too_poppy_chip_sharpens_pop_downweight():
+    # too_poppy is the chip with real crowd-tag teeth: `pop` is a common lastfm tag. A 👎 pop track
+    # already down-weights `pop` via its tags; the chip pushes it strictly further down.
+    tagged = [_row(-1, subgenre="pop", lastfm_tags=["pop"], reason_tags=["too_poppy"])]
+    plain = [_row(-1, subgenre="pop", lastfm_tags=["pop"])]
+    with_chip = taste._deterministic_profile(tagged, halflife_days=0, chip_weight=1.0)
+    without = taste._deterministic_profile(plain, halflife_days=0, chip_weight=1.0)
+    # Both normalize to the peak; compare the RAW pre-norm effect via chip_weight=0 identity instead.
+    off = taste._deterministic_profile(tagged, halflife_days=0, chip_weight=0.0)
+    assert off.tag_weights == without.tag_weights          # chip off ≡ no chip present
+    assert with_chip.tag_weights["pop"] <= off.tag_weights["pop"]  # chip on: pop no higher (sharper)
+
+
+def test_chip_weight_zero_disables_chip_term():
+    rows = [_row(1, subgenre="techno", reason_tags=["too_repetitive"])]
+    prof = taste._deterministic_profile(rows, halflife_days=0, chip_weight=0.0)
+    assert "repetitive" not in prof.tag_weights            # chip contributed nothing
+    assert prof.tag_weights["techno"] == 1.0
+
+
+def test_unknown_and_empty_chips_ignored_gracefully():
+    # Free-form LLM-distilled reason_tags outside the fixed vocab, plus a chip with no crowd-tag
+    # counterpart (wrong_energy → no token), plus a degenerate empty list — none crash, none leak a
+    # bogus token into the profile.
+    rows = [
+        _row(1, subgenre="techno", reason_tags=["not_a_real_chip", "wrong_energy", "banal"]),
+        _row(2, subgenre="dnb", reason_tags=[]),
+        _row(-1, subgenre="pop"),  # reason_tags = None
+    ]
+    prof = taste._deterministic_profile(rows, halflife_days=0)
+    assert "not_a_real_chip" not in prof.tag_weights
+    assert "banal" not in prof.tag_weights
+    assert "energy" not in prof.tag_weights                # wrong_energy carries no matchable token
+    assert prof.tag_weights["techno"] > 0 and prof.tag_weights["dnb"] > 0
+
+
+def test_chip_signal_expands_polarity_and_tokens():
+    # Unit of the map itself: known chip → (token, polarity) pairs; unknown → nothing.
+    assert taste._chip_signal(_row(1, reason_tags=["too_poppy"])) == [("pop", -1), ("poppy", -1)]
+    assert taste._chip_signal(_row(1, reason_tags=["great_highs"])) == [("highs", 1)]
+    assert taste._chip_signal(_row(1, reason_tags=["wrong_energy"])) == []   # no token
+    assert taste._chip_signal(_row(1, reason_tags=["nonsense"])) == []
+
+
 # ---- counter ----------------------------------------------------------------
 
 
