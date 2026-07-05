@@ -164,6 +164,23 @@ button.icon:hover { color: var(--fg); background: var(--panel-2); }
 .aud-card .score.score-neg { color: #c06c6c; }
 .aud-audio { width: 100%; height: 32px; margin: 8px 0 2px; }
 
+/* Triage list mode (Roadmap #5): a compact, keyboard-driven one-row-per-candidate table. */
+.filters .bulk { font-size: 12px; }
+.filters .bulk input { width: 5.5em; }
+.triage-help { font-size: 12px; margin: 0 0 8px; }
+.triage-help b { color: var(--fg); background: var(--panel-2); border-radius: 4px; padding: 0 5px; }
+table.triage td { vertical-align: top; }
+table.triage .score-cell { white-space: nowrap; }
+table.triage .score-cell.score-pos { color: #6cc070; }
+table.triage .score-cell.score-neg { color: #c06c6c; }
+table.triage .small { font-size: 10px; }
+table.triage .tr-track b { color: var(--fg); }
+table.triage .tr-why { max-width: 22em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+table.triage .tr-rate { white-space: nowrap; }
+table.triage tr.sel { background: var(--panel-2); box-shadow: inset 3px 0 0 var(--accent); }
+table.triage tr.playing .tr-play { color: var(--accent); }
+#triage-audio { display: none; }
+
 /* Feedback ratings + reason chips (R1) */
 .filters label.check { color: var(--fg); }
 .fb { display: inline-flex; gap: 0; vertical-align: middle; }
