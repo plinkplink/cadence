@@ -115,6 +115,30 @@ CREATE TABLE IF NOT EXISTS lastfm_similar_cache (
     similar    TEXT NOT NULL,                  -- JSON array of similar artist names
     fetched_at TEXT NOT NULL
 );
+
+-- Roadmap #2 audition outcome ledger, additive (the §6 `tracks` spine is untouched; this mirrors
+-- the `lastfm_similar_cache` CREATE-IF-NOT-EXISTS pattern). An **append-only** record of every
+-- audition verdict, so the "is the recommender converting?" question survives the destructive
+-- verdict paths: promotion NULLs `candidate_score` and a hard-delete removes the row entirely, so
+-- without this table every verdict evaporates. Each row snapshots the provenance + the taste score
+-- *at verdict time* (captured BEFORE promotion nulls it) so metrics are computable long after the
+-- track row has moved on or been deleted. `track_id` is a soft reference (NOT a FK — the row it
+-- points at may be hard-deleted). Verdict vocabulary: 'kept' (👍/🔥 promotion of an audition),
+-- 'rejected' (👎 on an audition — stays as negative signal, off device), 'deleted' (hard-delete of
+-- an *unrated* audition). Append-only means a later verdict change appends a new row rather than
+-- mutating the old one (e.g. a 👎'd audition the user later 👍s writes a second 'kept' row); metrics
+-- read the whole ledger. See `outcomes.py` for the write + read-side math.
+CREATE TABLE IF NOT EXISTS audition_outcomes (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_id        INTEGER,                   -- soft ref to tracks.id at verdict time (may be gone)
+    artist          TEXT,                      -- snapshot (survives the track row's edit/delete)
+    title           TEXT,                      -- snapshot
+    discovered_via  TEXT,                      -- provenance snapshot, e.g. lastfm:similar:Noisia
+    candidate_score REAL,                      -- taste score captured BEFORE promotion NULLs it
+    verdict         TEXT NOT NULL,             -- 'kept' | 'rejected' | 'deleted'
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outcomes_created ON audition_outcomes(created_at);
 """
 
 

@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import art, dedup, discover, librarian, monitor, pipeline, playlist, sync, taste
+from . import art, dedup, discover, librarian, monitor, outcomes, pipeline, playlist, sync, taste
 from .config import Config, load_config
 from .db import Database, get_setting, set_setting
 from .enqueue import enqueue
@@ -378,8 +378,11 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
             raise HTTPException(status_code=400, detail="feedback must be -1, 1, 2, or null")
         notes = (req.notes or "").strip() or None   # blank / whitespace-only → NULL
         conn = db.conn()
+        # Roadmap #2: read the provenance + candidate_score + prior rating BEFORE the update — the
+        # promotion SQL below NULLs `candidate_score`, so the ledger snapshot must be captured now.
         row = conn.execute(
-            "SELECT source_kind FROM tracks WHERE id = ?", (track_id,)
+            "SELECT source_kind, feedback, discovered_via, candidate_score, artist, title "
+            "FROM tracks WHERE id = ?", (track_id,)
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail=f"no track with id {track_id}")
@@ -400,6 +403,23 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         # the worker rebuilds the profile once enough have accrued. Library metadata, no rebake.
         if req.feedback is not None:
             taste.bump_rating_counter(conn)
+        # Roadmap #2: record the audition verdict to the durable ledger (same transaction, no
+        # `updated_at` bump — outcomes never touches `tracks`). A 👍/🔥 that promotes is a 'kept';
+        # a 👎 that *transitions* an audition into downvoted is a 'rejected' (re-downvoting an
+        # already-downvoted audition, or clearing a rating, records nothing — the ledger is a log of
+        # verdicts, not clicks). The snapshot uses the pre-NULL `candidate_score` read above.
+        if row["source_kind"] == "audition":
+            verdict = None
+            if promote:
+                verdict = "kept"
+            elif req.feedback == -1 and row["feedback"] != -1:
+                verdict = "rejected"
+            if verdict:
+                outcomes.record(
+                    conn, track_id=track_id, artist=row["artist"], title=row["title"],
+                    discovered_via=row["discovered_via"],
+                    candidate_score=row["candidate_score"], verdict=verdict,
+                )
         conn.commit()
         return {"id": track_id, "feedback": req.feedback,
                 "reason_tags": req.reason_tags, "notes": notes,
@@ -434,6 +454,19 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         on app start without loading the whole audition list.
         """
         return {"count": discover.count_unrated_auditions(db)}
+
+    @app.get("/api/discover/metrics")
+    def discover_metrics():
+        """Is discovery working? Keep-rate + trend + per-source breakdown from the outcome ledger.
+
+        Read-only aggregation over the append-only `audition_outcomes` table (Roadmap #2): overall
+        keep-rate with raw counts, a rolling window (last N days + last N verdicts, to see the
+        trend), the per-provenance-source breakdown, and the score↔verdict relationship. The ledger
+        starts empty (past verdicts are unrecoverable — promotions nulled their scores, deletions
+        removed their rows), so `collecting_since` is None until the first verdict lands; the panel
+        renders "collecting since <date>" from it. Counts ride alongside every rate so the dashboard
+        can caveat small-n."""
+        return outcomes.metrics(db.conn())
 
     @app.post("/api/tracks/{track_id}/tags")
     def set_tags_endpoint(track_id: int, req: TagsRequest):
@@ -504,7 +537,8 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         """
         conn = db.conn()
         row = conn.execute(
-            "SELECT status, filepath, youtube_id FROM tracks WHERE id = ?", (track_id,)
+            "SELECT status, filepath, youtube_id, source_kind, feedback, discovered_via, "
+            "candidate_score, artist, title FROM tracks WHERE id = ?", (track_id,)
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail=f"no track with id {track_id}")
@@ -512,6 +546,16 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
             raise HTTPException(
                 status_code=409,
                 detail=f"track is {row['status']} (in flight); wait until it settles to delete",
+            )
+        # Roadmap #2: deleting an *unrated* audition is itself a verdict ('deleted' — the user threw
+        # the candidate away without rating it, a miss for the recommender). A rated audition's
+        # verdict was already logged at rating time (kept/rejected), so we don't double-count. Snap
+        # the row to the ledger before the DELETE removes it — same transaction, one commit below.
+        if row["source_kind"] == "audition" and row["feedback"] is None:
+            outcomes.record(
+                conn, track_id=track_id, artist=row["artist"], title=row["title"],
+                discovered_via=row["discovered_via"],
+                candidate_score=row["candidate_score"], verdict="deleted",
             )
         if row["filepath"]:
             try:
