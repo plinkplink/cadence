@@ -108,14 +108,28 @@
 
     <!-- Settings -->
     <section id="tab-settings" class="tab">
-      <h3>Taste profile <span id="taste-meta" class="muted"></span></h3>
-      <p class="muted">Learned from your 🔥/👍/👎 ratings; refreshed automatically as you rate. It
-        ranks the audition queue — read-only here.</p>
-      <div id="taste-prose" class="taste-prose muted">No profile yet.</div>
-      <div id="taste-weights" class="taste-weights"></div>
-      <div>
-        <button id="taste-rebuild">Rebuild now</button>
-        <span id="taste-status" class="muted"></span>
+      <div class="settings-row">
+        <div class="panel-col">
+          <h3>Taste profile <span id="taste-meta" class="muted"></span></h3>
+          <p class="muted">Learned from your 🔥/👍/👎 ratings; refreshed automatically as you rate. It
+            ranks the audition queue — read-only here.</p>
+          <div id="taste-prose" class="taste-prose muted">No profile yet.</div>
+          <div id="taste-weights" class="taste-weights"></div>
+          <div>
+            <button id="taste-rebuild">Rebuild now</button>
+            <span id="taste-status" class="muted"></span>
+          </div>
+        </div>
+
+        <!-- Discovery performance (Roadmap #2): read-only "is the recommender converting?" panel,
+             computed from the append-only audition outcome ledger. Raw counts sit next to every
+             percentage on purpose (a dozen verdicts is not statistical truth). -->
+        <div class="panel-col">
+          <h3>Discovery performance <span class="muted">(is it working?)</span></h3>
+          <p class="muted">Keep-rate = auditions you 👍/🔥 (kept) ÷ all auditions you gave a verdict
+            (kept + 👎 rejected + deleted). Read-only.</p>
+          <div id="disco-metrics" class="disco-metrics muted">Loading…</div>
+        </div>
       </div>
 
       <h3>Monitored playlists <span class="muted">(auto-enqueues new videos from your own YouTube playlists)</span></h3>

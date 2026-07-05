@@ -207,6 +207,17 @@ button.icon:hover { color: var(--fg); background: var(--panel-2); }
 .weight.pos { background: #14331f; color: #8fe0a8; }
 .weight.neg { background: #3a1f1f; color: #e89a9a; }
 
+/* Settings two-up: taste profile beside discovery performance (Roadmap #2) */
+.settings-row { display: flex; flex-wrap: wrap; gap: 28px; align-items: flex-start; }
+.settings-row .panel-col { flex: 1 1 340px; min-width: 300px; }
+.disco-metrics { color: var(--fg); }
+.disco-headline { display: flex; align-items: baseline; gap: 8px; margin: 6px 0; flex-wrap: wrap; }
+.disco-big { font-size: 30px; font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums; }
+.disco-caveat { color: #e0c48f; margin: 4px 0; }
+.disco-since { font-size: 12px; margin-top: 8px; }
+.disco-sources { width: auto; min-width: 240px; margin: 8px 0; }
+.disco-sources th, .disco-sources td { padding: 4px 10px; }
+
 /* Editor title: inline artist/title edit with a hover pencil */
 #edit-track { display: flex; align-items: center; gap: 8px; }
 #et-edit { opacity: 0; transition: opacity 0.1s; font-size: 14px; }

@@ -95,7 +95,7 @@ $$('#tabs button').forEach((btn) => btn.addEventListener('click', () => {
   if (tab === 'library') loadLibrary();
   if (tab === 'audition') loadAuditions();
   if (tab === 'playlist') { if (!bandPresets.length) loadPresets(); loadSaved(); }
-  if (tab === 'settings') { loadPrompt(); loadTaste(); loadMonitor(); }
+  if (tab === 'settings') { loadPrompt(); loadTaste(); loadMetrics(); loadMonitor(); }
 }));
 
 // --- queue (compact header read-out, auto-refreshed) -------------------------
@@ -712,6 +712,65 @@ $('#taste-rebuild').addEventListener('click', async () => {
     loadTaste();
   } catch (e) { $('#taste-status').textContent = ''; toast(`taste: ${e.message}`, true); }
 });
+
+// --- settings: discovery performance (Roadmap #2, read-only ledger metrics) --
+
+function pct(rate) {
+  return rate === null || rate === undefined ? '—' : `${Math.round(rate * 100)}%`;
+}
+
+// Below this many verdicts the numbers are anecdote, not signal — render a caveat.
+const DISCO_SMALL_N = 12;
+
+function renderMetrics(d) {
+  if (!d.total) {
+    const since = d.collecting_since ? ` since ${fmtWhen(d.collecting_since)}` : '';
+    return `<p class="muted">No audition verdicts recorded yet — collecting${since || ' from your next 👍/👎/delete on an audition'}. ` +
+      `Past verdicts couldn't be backfilled (promotions cleared their scores, deletions removed the rows), so this starts empty.</p>`;
+  }
+  const caveat = d.total < DISCO_SMALL_N
+    ? `<p class="disco-caveat">⚠ only ${d.total} verdict(s) so far — treat these as directional, not statistical.</p>`
+    : '';
+  const w = d.window;
+  const rows = d.by_source.map((s) => `
+    <tr>
+      <td class="mono">${esc(s.source)}</td>
+      <td class="num">${pct(s.keep_rate)}</td>
+      <td class="num muted">${s.kept}/${s.total}</td>
+    </tr>`).join('') || '<tr><td colspan="3" class="muted">—</td></tr>';
+  const sc = d.score;
+  const scoreLine = (sc.kept.mean !== null || sc.rejected.mean !== null)
+    ? `<p class="muted">Mean score — kept: ${sc.kept.mean ?? '—'} (n=${sc.kept.n}) · rejected: ${sc.rejected.mean ?? '—'} (n=${sc.rejected.n})</p>`
+    : '';
+  const terciles = (sc.terciles && sc.terciles.length)
+    ? `<p class="muted">Keep-rate by score tercile — ` +
+      sc.terciles.map((t) => `${esc(t.label)} ${pct(t.keep_rate)} (${t.kept}/${t.total})`).join(' · ') + '</p>'
+    : '';
+  return `
+    ${caveat}
+    <div class="disco-headline">
+      <span class="disco-big">${pct(d.keep_rate)}</span>
+      <span class="muted">keep-rate · <b>${d.kept}</b> kept / <b>${d.total}</b> verdicts
+        (${d.rejected} rejected, ${d.deleted} deleted)</span>
+    </div>
+    <p class="muted">Trend — last ${w.days}d: ${pct(w.days_keep_rate)} (${w.days_kept}/${w.days_total})
+      · last ${w.recent_n}: ${pct(w.recent_keep_rate)} (${w.recent_kept}/${w.recent_total})</p>
+    <table class="disco-sources">
+      <thead><tr><th>Source</th><th class="num">Keep</th><th class="num">n</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+    ${scoreLine}${terciles}
+    <p class="muted disco-since">Collecting since ${fmtWhen(d.collecting_since)}.</p>`;
+}
+
+async function loadMetrics() {
+  try {
+    const d = await api('/api/discover/metrics');
+    $('#disco-metrics').innerHTML = renderMetrics(d);
+  } catch (e) {
+    $('#disco-metrics').textContent = `metrics: ${e.message}`;
+  }
+}
 
 // --- settings: monitored playlists (Phase 4 playlist monitoring) -------------
 
