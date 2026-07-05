@@ -34,10 +34,23 @@ num_top_tracks = 2          # top-N tracks per similar artist to audition (R3)
 num_tag_tracks = 3          # top-N tracks per liked tag to audition (R3 follow-up tag source)
 # base_url = "https://ws.audioscrobbler.com/2.0/"   # override only if proxying
 
+[listenbrainz]
+# ListenBrainz candidate source (post-R4). CC0 and UNKEYED for reads — no secret, no `.env` entry;
+# `active` gates purely on `enabled` (the same enabled-flag mechanism as `[lastfm]`, minus the key).
+# It's a different graph than Last.fm (MetaBrainz listen data), reached through the LB Radio playlist
+# generator: a liked artist becomes an `artist:(…)` prompt and a liked tag a `tag:(…)` prompt, each
+# yielding taste-relevant recordings that drop into the same `[discovery]` round-robin. Off by
+# default (a new outbound source) — flip `enabled` to add it alongside / instead of Last.fm.
+enabled          = false
+radio_mode       = "medium"   # LB Radio breadth: "easy" (closest to prompt) | "medium" | "hard" (deep cuts)
+num_radio_tracks = 3          # top-N recordings to keep per LB Radio prompt (per seed)
+# base_url = "https://api.listenbrainz.org/1/"   # override only if proxying
+
 [discovery]
-# R3 audition loop: turn 👍/🔥 ratings into new tracks to audition. Candidates come from two
-# Last.fm-backed sources (needs `[lastfm]` enabled + a key) — similar-artists of liked artists, and
-# top tracks of liked sub-genre tags — drained round-robin under one `refill_batch` budget. They're
+# R3 audition loop: turn 👍/🔥 ratings into new tracks to audition. Candidates come from Last.fm-backed
+# sources (needs `[lastfm]` enabled + a key) — similar-artists of liked artists, and top tracks of
+# liked sub-genre tags — and, when `[listenbrainz].enabled`, two LB Radio sources (artist- and
+# tag-seeded). All active sources are drained round-robin under one `refill_batch` budget. They're
 # resolved to YouTube via yt-dlp `ytsearch` and auto-enqueued as `source_kind='audition'` (kept off
 # the device until you rate one up in the Audition tab). Off by default — flip `enabled` once you
 # have a few likes. (The Bandcamp/RYM + 1001tracklists scrapers from the original plan are deferred:

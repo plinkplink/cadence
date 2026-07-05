@@ -1,13 +1,18 @@
 """R3 audition loop — the candidate generator (+ R4b ranking).
 
-Turns the user's liked tracks (👍/🔥) into new tracks to audition. Two Last.fm-backed candidate
-sources, drained **round-robin** under one shared `[discovery].refill_batch` budget so neither
-starves the other:
+Turns the user's liked tracks (👍/🔥) into new tracks to audition. Candidate sources are drained
+**round-robin** under one shared `[discovery].refill_batch` budget so none starves the others. Two
+are Last.fm-backed, two are ListenBrainz-backed (CC0, unkeyed — a different graph); each provider's
+sources only join the round-robin when that provider is `active`:
 
-  1. **similar-artists** — per seed (a distinct cleaned `artist` from a `feedback IN (1,2)` track,
-     🔥 first): `similar_artists` (cached) → each new similar artist → `top_tracks`.
-  2. **tags** (R3 follow-up) — per liked sub-genre tag (aggregated from `lastfm_tags`/`subgenre`/
-     `genre` of liked tracks, most-liked first): `tag_top_tracks` → `(artist, title)` pairs.
+  1. **similar-artists** (Last.fm) — per seed (a distinct cleaned `artist` from a `feedback IN (1,2)`
+     track, 🔥 first): `similar_artists` (cached) → each new similar artist → `top_tracks`.
+  2. **tags** (Last.fm, R3 follow-up) — per liked sub-genre tag (aggregated from `lastfm_tags`/
+     `subgenre`/`genre` of liked tracks, most-liked first): `tag_top_tracks` → `(artist, title)`.
+  3. **artist-radio** (ListenBrainz, post-R4) — per liked-artist seed: LB Radio `artist:(<seed>)` →
+     `(artist, title)` pairs. Provenance `listenbrainz:artist:<seed>`.
+  4. **tag-radio** (ListenBrainz, post-R4) — per liked tag: LB Radio `tag:(<tag>)` → `(artist,
+     title)` pairs. Provenance `listenbrainz:tag:<tag>`.
 
 Each candidate then runs the same core: `resolve_youtube_id("artist title")` →
 `enqueue(source_kind='audition', discovered_via=…)`. A **mainstream guard** drops blocklisted /
@@ -44,7 +49,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Iterator
 
-from . import lastfm, pipeline, taste
+from . import lastfm, listenbrainz, pipeline, taste
 from .config import Config
 from .db import Database
 from .enqueue import enqueue
@@ -75,6 +80,16 @@ def _norm(name: str | None) -> str:
     return " ".join((name or "").split()).casefold()
 
 
+def sources_available(cfg: Config) -> bool:
+    """Is at least one candidate provider reachable (Last.fm keyed, or ListenBrainz enabled)?
+
+    The refill gate: discovery has nothing to draw from unless a provider is `active`. Last.fm needs
+    a key (`cfg.lastfm.active`); ListenBrainz is CC0/unkeyed so it's active on its `enabled` flag
+    alone. Callers still AND this with `cfg.discovery.enabled` — this only answers "is there a
+    source", not "is discovery on"."""
+    return cfg.lastfm.active or cfg.listenbrainz.active
+
+
 def refill_auditions(
     db: Database,
     cfg: Config,
@@ -83,15 +98,19 @@ def refill_auditions(
     similar=lastfm.similar_artists,
     top_tracks=lastfm.top_tracks,
     tag_tracks=lastfm.tag_top_tracks,
+    lb_artist=listenbrainz.artist_radio,
+    lb_tag=listenbrainz.tag_radio,
 ) -> RefillResult:
     """Expand liked artists + tags into fresh `source_kind='audition'` rows. Idempotent, bounded.
 
-    No-ops (returns zeros) unless discovery is enabled *and* Last.fm is reachable — every source is
-    Last.fm-backed, so a keyless install has nothing to discover from. The two sources are drained
-    round-robin under the single `refill_batch` budget so neither starves the other.
+    No-ops (returns zeros) unless discovery is enabled *and* at least one candidate provider is
+    reachable (`sources_available`) — a keyless, ListenBrainz-off install has nothing to discover
+    from. All active sources are drained round-robin under the single `refill_batch` budget so none
+    starves the others; a provider's sources only join the round-robin when that provider is active,
+    so the source set adapts to whichever of Last.fm / ListenBrainz is configured.
     """
     result = RefillResult()
-    if not (cfg.discovery.enabled and cfg.lastfm.active):
+    if not (cfg.discovery.enabled and sources_available(cfg)):
         return result
 
     conn = db.conn()
@@ -106,10 +125,16 @@ def refill_auditions(
     existing_ids = {r["youtube_id"] for r in conn.execute("SELECT youtube_id FROM tracks")}
 
     sources: list[Iterator[tuple[str, str, str]]] = []
-    if seeds:
-        sources.append(_similar_candidates(conn, cfg, seeds, blocked, similar, top_tracks))
-    if tags:
-        sources.append(_tag_candidates(tags, cfg, tag_tracks))
+    if cfg.lastfm.active:
+        if seeds:
+            sources.append(_similar_candidates(conn, cfg, seeds, blocked, similar, top_tracks))
+        if tags:
+            sources.append(_tag_candidates(tags, cfg, tag_tracks))
+    if cfg.listenbrainz.active:
+        if seeds:
+            sources.append(_lb_artist_candidates(seeds, cfg, lb_artist))
+        if tags:
+            sources.append(_lb_tag_candidates(tags, cfg, lb_tag))
 
     # R4b: the taste profile lets refill drop sub-threshold junk *before* it spends a download.
     ctx = build_scoring_context(conn, cfg)
@@ -205,6 +230,26 @@ def _tag_candidates(tags: list[str], cfg: Config, tag_tracks) -> Iterator[tuple[
     for tag in tags:
         for art, title in tag_tracks(tag, cfg):
             yield art, title, f"lastfm:tag:{tag}"
+
+
+def _lb_artist_candidates(
+    seeds: list[str], cfg: Config, lb_artist
+) -> Iterator[tuple[str, str, str]]:
+    """Yield `(artist, title, provenance)` from ListenBrainz LB Radio seeded on each liked artist.
+
+    Lazy, like the Last.fm generators — the round-robin pulls only as many as the batch needs, and
+    the shared `_consume` handles the artist mainstream-guard + cross-source dedup, so this stays a
+    thin per-seed radio call (no cache: LB Radio is a fresh generative playlist each time)."""
+    for seed in seeds:
+        for art, title in lb_artist(seed, cfg):
+            yield art, title, f"listenbrainz:artist:{seed}"
+
+
+def _lb_tag_candidates(tags: list[str], cfg: Config, lb_tag) -> Iterator[tuple[str, str, str]]:
+    """Yield `(artist, title, provenance)` from ListenBrainz LB Radio seeded on each liked tag."""
+    for tag in tags:
+        for art, title in lb_tag(tag, cfg):
+            yield art, title, f"listenbrainz:tag:{tag}"
 
 
 def count_unrated_auditions(db: Database) -> int:
@@ -387,10 +432,12 @@ def score_candidate(*, tags, artist, bpm, ctx: ScoringContext) -> float:
 def _prescore(artist: str, via: str, ctx: ScoringContext) -> float:
     """A candidate's provisional score at refill time, from only what's known pre-download.
 
-    The candidate has no row yet (no BPM, no crowd tags), but the provenance string carries the
-    tag a tag-source candidate came from (`lastfm:tag:<tag>`), which is itself a scorable token.
-    Used purely to drop sub-`score_floor` junk before a download is spent."""
-    tags = [via[len("lastfm:tag:"):]] if via.startswith("lastfm:tag:") else []
+    The candidate has no row yet (no BPM, no crowd tags), but the provenance string of a tag-source
+    candidate (`<provider>:tag:<tag>`, either `lastfm:` or `listenbrainz:`) carries the tag it came
+    from, which is itself a scorable token. Used purely to drop sub-`score_floor` junk before a
+    download is spent."""
+    parts = via.split(":", 2)
+    tags = [parts[2]] if len(parts) == 3 and parts[1] == "tag" else []
     return score_candidate(tags=tags, artist=artist, bpm=None, ctx=ctx)
 
 

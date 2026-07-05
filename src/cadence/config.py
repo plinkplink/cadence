@@ -99,6 +99,27 @@ class LastFM:
 
 
 @dataclass(frozen=True)
+class ListenBrainz:
+    """ListenBrainz read API (post-R4 CC0 candidate source — LB Radio).
+
+    ListenBrainz reads are **unkeyed**, so — unlike `[lastfm]` — there is no secret and `active`
+    gates purely on `enabled` (the same `enabled`-flag mechanism, minus the api-key half). It's a
+    different graph than Last.fm (MetaBrainz listen data, CC0), reached through the LB Radio
+    playlist generator, which turns a plain artist/tag prompt into taste-relevant recordings.
+    Off by default: it's a new outbound network source, so an existing install only starts hitting
+    it once the user opts in (mirrors `[discovery].enabled` defaulting off).
+    """
+    enabled: bool
+    base_url: str            # LB API root; the LB Radio path is appended to it
+    radio_mode: str          # LB Radio breadth: "easy" | "medium" | "hard"
+    num_radio_tracks: int    # top-N recordings to keep per LB Radio prompt
+
+    @property
+    def active(self) -> bool:
+        return self.enabled
+
+
+@dataclass(frozen=True)
 class Discovery:
     """R3 audition loop: turn liked tracks into new candidates to audition (Last.fm-only in v1).
 
@@ -188,6 +209,7 @@ class Config:
     worker: Worker
     llm: LLM
     lastfm: LastFM
+    listenbrainz: ListenBrainz
     discovery: Discovery
     bpm: BPM
     device: Device
@@ -204,6 +226,7 @@ def from_dict(data: dict) -> Config:
     wrk = data["worker"]
     llm = data.get("llm", {})
     lastfm = data.get("lastfm", {})
+    lb = data.get("listenbrainz", {})
     disc = data.get("discovery", {})
     bpm = data.get("bpm", {})
     dev = data.get("device", {})
@@ -261,6 +284,12 @@ def from_dict(data: dict) -> Config:
             num_similar=int(lastfm.get("num_similar", 12)),
             num_top_tracks=int(lastfm.get("num_top_tracks", 2)),
             num_tag_tracks=int(lastfm.get("num_tag_tracks", 3)),
+        ),
+        listenbrainz=ListenBrainz(
+            enabled=bool(lb.get("enabled", False)),
+            base_url=lb.get("base_url", "https://api.listenbrainz.org/1/"),
+            radio_mode=str(lb.get("radio_mode", "medium")),
+            num_radio_tracks=int(lb.get("num_radio_tracks", 3)),
         ),
         discovery=Discovery(
             enabled=bool(disc.get("enabled", False)),

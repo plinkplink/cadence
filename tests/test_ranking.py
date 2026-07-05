@@ -204,6 +204,33 @@ def test_refill_drops_sub_threshold_candidates(db, cfg):
     assert result.skipped >= 1
 
 
+def test_refill_prescore_applies_to_listenbrainz_tag_provenance(db, cfg):
+    # The generalized _prescore extracts the tag from a `listenbrainz:tag:<tag>` provenance too, so a
+    # disliked LB tag-radio candidate is dropped pre-download exactly like the Last.fm tag one.
+    _add_seed(db)
+    _set_profile(db, tag_weights={"neurofunk": 1.0, "pop": -1.0})
+    cfg = dataclasses.replace(
+        _active(cfg, score_floor=0.0),
+        listenbrainz=dataclasses.replace(cfg.listenbrainz, enabled=True),
+    )
+    db.conn().execute("UPDATE tracks SET lastfm_tags = ? WHERE youtube_id = 'seed0000000'",
+                      (json.dumps(["neurofunk", "pop"]),))
+    db.conn().commit()
+
+    def lb_tag(tag, c):
+        return {"neurofunk": [("Phace", "Imho")], "pop": [("Popstar", "Hit")]}.get(tag, [])
+
+    result = discover.refill_auditions(
+        db, cfg, similar=lambda a, c: [], top_tracks=lambda a, c: [], tag_tracks=lambda t, c: [],
+        lb_artist=lambda a, c: [], lb_tag=lb_tag, resolve=_resolve(),
+    )
+    vias = [r["discovered_via"] for r in db.conn().execute(
+        "SELECT discovered_via FROM tracks WHERE source_kind='audition'").fetchall()]
+    assert "listenbrainz:tag:neurofunk" in vias      # liked LB tag survived
+    assert "listenbrainz:tag:pop" not in vias         # disliked LB tag dropped pre-download
+    assert result.skipped >= 1
+
+
 # ---- API ordering + why line ------------------------------------------------
 
 

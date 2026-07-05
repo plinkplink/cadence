@@ -289,6 +289,127 @@ def test_tag_seeding_disabled_keeps_tag_source_dormant(db, cfg):
     assert result.tag_seeds == 0 and result.enqueued == 1   # only the similar source ran
 
 
+# --- post-R4: ListenBrainz source ---------------------------------------------
+
+
+def _lb_active(cfg, **disc_over):
+    """cfg with discovery enabled AND ListenBrainz active — but Last.fm left INACTIVE (no key), so
+    these tests exercise a ListenBrainz-only install where LB is the sole candidate provider."""
+    cfg = dataclasses.replace(cfg, listenbrainz=dataclasses.replace(cfg.listenbrainz, enabled=True))
+    return dataclasses.replace(cfg, discovery=dataclasses.replace(cfg.discovery, enabled=True, **disc_over))
+
+
+def _lb(mapping):
+    """Fake LB Radio source (artist_radio / tag_radio): mapping[seed] → [(artist,title),…]."""
+    def lb(seed, cfg):
+        lb.calls.append(seed)
+        return list(mapping.get(seed, []))
+    lb.calls = []
+    return lb
+
+
+def test_sources_available_reflects_either_provider(cfg):
+    assert discover.sources_available(cfg) is False        # default: no Last.fm key, LB off
+    lb_on = dataclasses.replace(cfg, listenbrainz=dataclasses.replace(cfg.listenbrainz, enabled=True))
+    assert discover.sources_available(lb_on) is True       # unkeyed LB is active on `enabled` alone
+    lfm_on = dataclasses.replace(cfg, lastfm=dataclasses.replace(cfg.lastfm, api_key="k", enabled=True))
+    assert discover.sources_available(lfm_on) is True
+
+
+def test_no_source_is_a_noop_even_when_discovery_enabled(db, cfg):
+    _add(db, youtube_id="seed0000000", artist="Noisia", feedback=2)
+    only_disc = dataclasses.replace(cfg, discovery=dataclasses.replace(cfg.discovery, enabled=True))
+    result = discover.refill_auditions(db, only_disc, resolve=_resolve())   # neither provider active
+    assert result.enqueued == 0 and _auditions(db) == []
+
+
+def test_listenbrainz_artist_source_enqueues(db, cfg):
+    # A Last.fm-less install still discovers: LB Radio artist-seeded on a liked artist.
+    _add(db, youtube_id="seed0000000", artist="Noisia", feedback=2)
+    result = discover.refill_auditions(
+        db, _lb_active(cfg),
+        lb_artist=_lb({"Noisia": [("Phace", "Imho"), ("Mefjus", "Blade")]}),
+        resolve=_resolve(),
+    )
+    rows = _auditions(db)
+    assert result.seeds == 1 and result.enqueued == 2 and len(rows) == 2
+    assert all(r["discovered_via"] == "listenbrainz:artist:Noisia" for r in rows)
+
+
+def test_listenbrainz_artist_source_seeds_known_artist_and_title(db, cfg):
+    # Same seeded-enqueue contract as the Last.fm sources: canonical (artist, title) on the row.
+    _add(db, youtube_id="seed0000000", artist="Noisia", feedback=2)
+    discover.refill_auditions(
+        db, _lb_active(cfg),
+        lb_artist=_lb({"Noisia": [("Phace", "Imho")]}), resolve=_resolve(),
+    )
+    row = _auditions(db)[0]
+    seeded = db.conn().execute(
+        "SELECT artist, title FROM tracks WHERE youtube_id = ?", (row["youtube_id"],)
+    ).fetchone()
+    assert seeded["artist"] == "Phace" and seeded["title"] == "Imho"
+
+
+def test_listenbrainz_tag_source_enqueues(db, cfg):
+    _add(db, youtube_id="seed0000000", artist="Noisia", feedback=2, lastfm_tags='["neurofunk"]')
+    result = discover.refill_auditions(
+        db, _lb_active(cfg),
+        lb_artist=_lb({}),                                  # no artist-radio candidates — isolate tags
+        lb_tag=_lb({"neurofunk": [("Current Value", "Hz")]}),
+        resolve=_resolve(),
+    )
+    rows = _auditions(db)
+    assert result.tag_seeds == 1 and result.enqueued == 1 and len(rows) == 1
+    assert rows[0]["discovered_via"] == "listenbrainz:tag:neurofunk"
+
+
+def test_artist_guard_applies_to_listenbrainz_candidates(db, cfg):
+    _add(db, youtube_id="seed0000000", artist="Noisia", feedback=2)
+    _add(db, youtube_id="down0000000", artist="Skrillex", feedback=-1)   # downvoted → blocked
+    result = discover.refill_auditions(
+        db, _lb_active(cfg),
+        lb_artist=_lb({"Noisia": [("Skrillex", "Bangarang"), ("Mefjus", "Blade")]}),
+        resolve=_resolve(),
+    )
+    assert result.enqueued == 1   # only Mefjus survived the mainstream guard
+
+
+def test_listenbrainz_disabled_keeps_lb_sources_dormant(db, cfg):
+    # Last.fm active, ListenBrainz off → LB fakes must never be called.
+    _add(db, youtube_id="seed0000000", artist="Noisia", feedback=2)
+    def boom(seed, cfg):
+        raise AssertionError(f"LB source must not run when disabled; called for {seed!r}")
+    result = discover.refill_auditions(
+        db, _active(cfg),
+        similar=_similar({"Noisia": ["Phace"]}), top_tracks=_top_tracks(),
+        lb_artist=boom, lb_tag=boom, resolve=_resolve(),
+    )
+    assert result.enqueued == 1   # only the Last.fm similar source ran
+
+
+def test_lastfm_and_listenbrainz_share_the_round_robin(db, cfg):
+    # Both providers active → all four sources drain round-robin under one batch, none starves.
+    _add(db, youtube_id="seed0000000", artist="Noisia", feedback=2, lastfm_tags='["neurofunk"]')
+    both = dataclasses.replace(
+        _active(cfg, refill_batch=4),
+        listenbrainz=dataclasses.replace(cfg.listenbrainz, enabled=True),
+    )
+    result = discover.refill_auditions(
+        db, both,
+        similar=_similar({"Noisia": ["LfmSim"]}), top_tracks=_top_tracks(default=("A",)),
+        tag_tracks=_tag_tracks({"neurofunk": [("LfmTag", "B")]}),
+        lb_artist=_lb({"Noisia": [("LbArt", "C")]}),
+        lb_tag=_lb({"neurofunk": [("LbTag", "D")]}),
+        resolve=_resolve(),
+    )
+    vias = {r["discovered_via"] for r in _auditions(db)}
+    assert result.enqueued == 4
+    assert vias == {
+        "lastfm:similar:Noisia", "lastfm:tag:neurofunk",
+        "listenbrainz:artist:Noisia", "listenbrainz:tag:neurofunk",
+    }
+
+
 def test_count_unrated_auditions(db, cfg):
     _add(db, youtube_id="aud00000001", source_kind="audition", status="ready", feedback=None)
     _add(db, youtube_id="aud00000002", source_kind="audition", status="queued", feedback=None)
