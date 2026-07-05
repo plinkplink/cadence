@@ -34,7 +34,7 @@ import time
 from datetime import datetime, timezone
 from typing import Callable
 
-from . import art, dedup, discover, lastfm, librarian, monitor, pipeline, taste
+from . import art, dedup, discover, eval, lastfm, librarian, monitor, pipeline, taste
 from .config import Config
 from .db import Database, get_setting, set_setting
 from .librarian import Characterization, TagSet
@@ -172,6 +172,9 @@ class Worker:
             # The weights just changed — every cached audition score is stale. Null them so the
             # R4b scoring pass re-ranks the queue against the fresh profile on the next iteration.
             discover.clear_audition_scores(self.db)
+            # Roadmap #1: re-grade the scorer against the rated tracks at the same seam. The
+            # back-test is cheap + deterministic, so recompute the AUC/calibration on every rebuild.
+            eval.recompute_and_store(self.db, self.cfg)
         except Exception:  # taste build is best-effort — a failure must never kill the worker
             log.exception("taste profile refresh failed")
             # Settle the counter anyway so a persistent failure doesn't refire every idle pass.

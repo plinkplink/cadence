@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import art, dedup, discover, librarian, monitor, pipeline, playlist, sync, taste
+from . import art, dedup, discover, eval, librarian, monitor, pipeline, playlist, sync, taste
 from .config import Config, load_config
 from .db import Database, get_setting, set_setting
 from .enqueue import enqueue
@@ -103,6 +103,9 @@ def _attach_score_why(conn, tracks: list[dict]) -> None:
     if not any(t.get("candidate_score") is not None for t in tracks):
         return
     profile = taste.load_profile(conn)
+    # Roadmap #1: translate the raw score through the stored calibration to a decile-style label
+    # ("≈ top-decile match"). Additive — the raw `candidate_score` is still returned untouched.
+    calibration = eval.load_eval(conn)["calibration"]
     for t in tracks:
         if t.get("candidate_score") is not None:
             t["score_why"] = discover.explain(
@@ -111,6 +114,7 @@ def _attach_score_why(conn, tracks: list[dict]) -> None:
                 artist=t.get("artist"),
                 profile=profile,
             )
+            t["score_label"] = eval.score_label(t.get("candidate_score"), calibration)
 
 
 def _remove_archive_line(archive: Path, youtube_id: str) -> None:
@@ -732,8 +736,13 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
 
         Always returns a shape, even before the first build (`has_profile=false`, empty weights —
         which score everything neutrally). The prose/weights are LLM-authored with a deterministic
-        floor; the dashboard shows them read-only (rebuilds are automatic or via /rebuild)."""
-        return taste.load_profile(db.conn())
+        floor; the dashboard shows them read-only (rebuilds are automatic or via /rebuild).
+
+        The offline back-test (roadmap #1) rides along under `eval`: the leave-one-out ranking AUC
+        + n the panel surfaces, plus the calibration blob (never shown as false-precision)."""
+        data = taste.load_profile(db.conn())
+        data["eval"] = eval.load_eval(db.conn())
+        return data
 
     @app.post("/api/settings/taste-profile/rebuild")
     def rebuild_taste_profile():
@@ -741,9 +750,14 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
 
         Runs the same LLM-with-deterministic-floor build the worker fires on its idle tier, so it
         works whether or not Ollama is up. Sync `def` → the blocking LLM call runs in FastAPI's
-        threadpool, never on the event loop. Returns the freshly built profile."""
+        threadpool, never on the event loop. Also re-runs the offline back-test (roadmap #1) at the
+        same seam the worker uses, so the AUC/calibration track the fresh profile. Returns the
+        freshly built profile (with the recomputed `eval` block)."""
         taste.build_profile(db, cfg)
-        return taste.load_profile(db.conn())
+        eval.recompute_and_store(db, cfg)
+        data = taste.load_profile(db.conn())
+        data["eval"] = eval.load_eval(db.conn())
+        return data
 
     @app.post("/api/sync-now")
     def sync_now():
