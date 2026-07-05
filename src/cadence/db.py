@@ -63,6 +63,15 @@ CREATE TABLE IF NOT EXISTS tracks (
     -- pass and the Last.fm crowd-tag fetch each run once per track, keyed off these.
     chars_done        INTEGER NOT NULL DEFAULT 0,
     lastfm_done       INTEGER NOT NULL DEFAULT 0,
+    -- Fuzzy/acoustic dedup (additive; the exact-tag `fingerprint` above stays the done-flag).
+    -- `acoustid_fingerprint` holds the Chromaprint raw print (base64-packed uint32s) when the
+    -- `fpcalc` binary is present — NULL when it is absent/short, so dedup degrades to tag-only.
+    -- `dup_review` is the conservative flag-for-review: the id of an earlier track a *fuzzy* tag
+    -- near-match suspects this is a re-upload of. The row stays `ready` (still synced) — a weak
+    -- tag-only signal must never silently pull a track off the device the way an exact/acoustic
+    -- collision does; a human confirms it.
+    acoustid_fingerprint TEXT,
+    dup_review        INTEGER,
     FOREIGN KEY (playlist_id) REFERENCES playlists(id)
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_status ON tracks(status);
@@ -156,6 +165,10 @@ class Database:
         # R2 idle-enrichment done-flags (characterization + Last.fm).
         "chars_done": "INTEGER NOT NULL DEFAULT 0",
         "lastfm_done": "INTEGER NOT NULL DEFAULT 0",
+        # Fuzzy/acoustic dedup (see SCHEMA above). Both nullable — the exact-tag `fingerprint`
+        # stays the dedup done-flag; these only ever get *populated* alongside it.
+        "acoustid_fingerprint": "TEXT",
+        "dup_review": "INTEGER",
     }
 
     @classmethod

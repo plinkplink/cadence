@@ -110,3 +110,18 @@ user_agent          = "Cadence/0.1 ( https://github.com/plinkplink/cadence )"  #
 [trim]
 silence_threshold_db = -50   # level below this (dBFS) counts as silence (Phase 3 auto-trim)
 min_silence_sec      = 0.5   # shortest silence run worth trimming; measured only, cut at P4 export
+
+[dedup]
+# Content-dedup escalation (§8 P2). Tier 1 (exact normalized artist+title key) always runs and
+# auto-demotes a later duplicate to status='duplicate' (off the device). The two tiers here are
+# extra layers over that; both thresholds are deliberately HIGH — a false positive either desyncs
+# a track (auto-demote) or nags you (review flag).
+fuzzy_enabled       = true   # rapidfuzz near-match over cleaned tags (pure-python, no binary)
+fuzzy_threshold     = 92.0   # WRatio [0..100]; at/above ⇒ FLAG for review (dup_review), NOT demote
+acoustic_enabled    = true   # Chromaprint layer — only bites when the `fpcalc` binary is on PATH
+acoustic_threshold  = 0.90   # bit-match [0..1] of two audio prints; at/above ⇒ auto-demote (proof)
+acoustic_length_sec = 120    # seconds of audio fpcalc analyses per track (bounds print size/runtime)
+# The acoustic tier needs a static `fpcalc` (Chromaprint) binary in ~/.local/bin, same approach as
+# ffmpeg — no sudo/apt. Get it from https://acoustid.org/chromaprint (the
+# chromaprint-fpcalc-<ver>-linux-x86_64.tar.gz release asset; it's statically linked). Absent ⇒
+# the acoustic tier silently no-ops and dedup behaves exactly as the tag-only tiers.

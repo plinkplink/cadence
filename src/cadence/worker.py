@@ -416,22 +416,54 @@ class Worker:
                     self._set(track_id, error_msg=f"tags: write failed: {e}")
                     log.warning("track %s tag write failed: %s", track_id, e)
 
-        # Dedup: key cleaned artist+title; a collision with an earlier ready track demotes
-        # this (later) copy to status='duplicate'. Needs clean tags. A non-null fingerprint
-        # is the done-flag, so this runs exactly once per track. Run before art so a
-        # duplicate skips the pointless cover fetch.
+        # Dedup: three escalating tiers keyed on cleaned tags + (when fpcalc is present) audio.
+        # Needs clean tags. A non-null `fingerprint` (the exact tag key) is the done-flag, so
+        # this whole block runs exactly once per track. Run before art so a demoted duplicate
+        # skips the pointless cover fetch. See dedup.py for the tier rationale.
         is_duplicate = False
         if tags_ok and row["fingerprint"] is None:
             key = dedup.dedup_key(artist, title)
-            original = dedup.find_duplicate(self.db.conn(), track_id, key)
+            updates: dict = {"fingerprint": key}     # exact key doubles as the done-flag
+            conn = self.db.conn()
+
+            # Tier 1: exact normalized-key collision → auto-demote (highest confidence).
+            original = dedup.find_duplicate(conn, track_id, key)
+
+            # Tier 3 print: compute + store the acoustic fingerprint whenever fpcalc can produce
+            # one (best-effort; None when the binary is absent or the clip is too short). Stored
+            # even on a tier-1 hit so it's never re-run, and so later tracks can match this row.
+            fp = None
+            if self.cfg.dedup.acoustic_enabled:
+                fp = dedup.fpcalc_fingerprint(path, length_sec=self.cfg.dedup.acoustic_length_sec)
+                if fp is not None:
+                    updates["acoustid_fingerprint"] = dedup.encode_fp(fp)
+
+            # Tier 3 match: audio proof of the same recording → auto-demote (only if tier 1 didn't
+            # already catch it). More reliable than tags, so auto-demote at a high threshold.
+            if original is None and fp is not None:
+                original = dedup.find_acoustic_duplicate(
+                    conn, track_id, fp, threshold=self.cfg.dedup.acoustic_threshold)
+                if original is not None:
+                    log.info("track %s acoustically matches track %s", track_id, original)
+
             if original is not None:
                 is_duplicate = True
-                self._set(track_id, fingerprint=key, status="duplicate",
-                          error_msg=f"duplicate of track {original}")
+                updates.update(status="duplicate", error_msg=f"duplicate of track {original}")
                 log.info("track %s is a duplicate of track %s", track_id, original)
             else:
-                self._set(track_id, fingerprint=key)
-                log.info("track %s dedup key recorded", track_id)
+                # Tier 2: rapidfuzz tag near-match → FLAG for review, do NOT demote. A tags-only
+                # guess is too weak to silently pull a track off the device; the row stays ready.
+                if self.cfg.dedup.fuzzy_enabled:
+                    suspect = dedup.find_fuzzy_duplicate(
+                        conn, track_id, artist, title,
+                        threshold=self.cfg.dedup.fuzzy_threshold)
+                    if suspect is not None:
+                        updates["dup_review"] = suspect
+                        log.info("track %s flagged as a possible duplicate of track %s "
+                                 "(fuzzy tag match, kept ready for review)", track_id, suspect)
+                if "dup_review" not in updates:
+                    log.info("track %s dedup key recorded", track_id)
+            self._set(track_id, **updates)
             progress = True
 
         # Album art: real cover (MusicBrainz/CAA) when tags are clean, else YouTube
