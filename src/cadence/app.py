@@ -403,15 +403,15 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
 
         Sync `def`, so the blocking Last.fm + yt-dlp resolves run in FastAPI's threadpool, never on
         the event loop (like `/enqueue_playlist`). Bounded by `[discovery].refill_batch`. Returns
-        the run's counts. 503 when discovery isn't configured (disabled, or no Last.fm key) — there
-        is no candidate source to refill from. Notifies the worker so the new `audition` rows drain
-        immediately rather than on the next poll.
+        the run's counts. 503 when discovery isn't configured (disabled, or no candidate provider —
+        no Last.fm key and ListenBrainz off) — there is no source to refill from. Notifies the worker
+        so the new `audition` rows drain immediately rather than on the next poll.
         """
-        if not (cfg.discovery.enabled and cfg.lastfm.active):
+        if not (cfg.discovery.enabled and discover.sources_available(cfg)):
             raise HTTPException(
                 status_code=503,
-                detail="discovery is disabled or Last.fm is not configured "
-                       "(set [discovery].enabled and a Last.fm key)",
+                detail="discovery is disabled or no candidate source is configured "
+                       "(set [discovery].enabled and either a Last.fm key or [listenbrainz].enabled)",
             )
         result = discover.refill_auditions(db, cfg)
         worker.notify()

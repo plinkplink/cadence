@@ -193,14 +193,15 @@ class Worker:
     def _maybe_refill_auditions(self) -> bool:
         """Auto-refill the audition queue when it's run below the low-water mark (R3).
 
-        Only fires when the worker is fully idle (called last in `process_one`), discovery +
-        Last.fm are configured, auto-refill is on, and a cooldown has elapsed. The cooldown is
+        Only fires when the worker is fully idle (called last in `process_one`), discovery is on
+        with at least one candidate provider reachable (`discover.sources_available` — Last.fm keyed
+        or ListenBrainz enabled), auto-refill is on, and a cooldown has elapsed. The cooldown is
         stamped *before* the refill runs — so even a dry run (no new candidates found) holds off the
-        next attempt, the backstop against hammering Last.fm/yt-dlp when discovery is tapped out.
-        Returns True iff it enqueued something (so the loop comes back around to drain it).
+        next attempt, the backstop against hammering the source APIs/yt-dlp when discovery is tapped
+        out. Returns True iff it enqueued something (so the loop comes back around to drain it).
         """
         d = self.cfg.discovery
-        if not (d.enabled and d.auto_refill and self.cfg.lastfm.active):
+        if not (d.enabled and d.auto_refill and discover.sources_available(self.cfg)):
             return False
         now = time.monotonic()
         if self._last_refill_at is not None and now - self._last_refill_at < d.cooldown_sec:
