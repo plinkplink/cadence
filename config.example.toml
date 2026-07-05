@@ -66,6 +66,10 @@ blocklist      = []         # artist names to never audition, e.g. ["Taylor Swif
 tag_seeding    = true       # enable the tag source (top tracks of your most-liked sub-genre tags)
 num_tag_seeds  = 6          # how many top liked tags to expand per refill
 tag_blocklist  = []         # tags to never browse, e.g. ["pop", "mainstream"] (the guard, tag side)
+taste_halflife_days = 180   # recency half-life (days) for a rating's weight in the taste profile: a
+                            # rating this many days old counts half as much as a fresh one, so the
+                            # profile tracks taste drift. Floored at 0.25× (a hard-won 👎 never fully
+                            # vanishes — the mainstream guard leans on old downvotes). 0 disables decay.
 
 [monitor]
 # Phase 4 playlist monitoring (your OWN playlists only). When enabled, the worker periodically

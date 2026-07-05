@@ -143,6 +143,49 @@ def test_feedback_clears_to_null_and_drops_empty_tags(client):
     assert detail["notes"] is None
 
 
+def test_feedback_stamps_feedback_at_and_never_bumps_updated_at(client):
+    """Roadmap #3: rating a track stamps `feedback_at` (recency signal) but MUST NOT bump
+    `updated_at` — a bump would mark the baked audio stale and force a needless device re-bake."""
+    tid = _insert(client.db, youtube_id="fbatstamp11", created_at="2026-01-01")
+
+    def _row():
+        return client.db.conn().execute(
+            "SELECT feedback, feedback_at, updated_at FROM tracks WHERE id = ?", (tid,)
+        ).fetchone()
+
+    assert _row()["feedback_at"] is None                       # unrated → no stamp
+    client.post(f"/api/tracks/{tid}/feedback", json={"feedback": 1})
+    first = _row()
+    assert first["feedback_at"] is not None                    # rating set → stamped (UTC ISO)
+    assert first["updated_at"] == "2026-01-01"                 # invariant: no re-bake trigger
+
+    # Changing the rating re-stamps feedback_at (still no updated_at bump).
+    client.post(f"/api/tracks/{tid}/feedback", json={"feedback": 2})
+    changed = _row()
+    assert changed["feedback_at"] >= first["feedback_at"]
+    assert changed["updated_at"] == "2026-01-01"
+
+    # Clearing the rating nulls feedback_at.
+    client.post(f"/api/tracks/{tid}/feedback", json={"feedback": None})
+    cleared = _row()
+    assert cleared["feedback"] is None and cleared["feedback_at"] is None
+    assert cleared["updated_at"] == "2026-01-01"
+
+
+def test_feedback_rerating_same_value_preserves_original_stamp(client):
+    """Re-submitting the SAME rating (e.g. only editing notes/chips) keeps the original
+    `feedback_at` — a note edit must not reset the recency-decay clock."""
+    tid = _insert(client.db, youtube_id="fbatkeep111")
+    client.post(f"/api/tracks/{tid}/feedback", json={"feedback": 1})
+    original = client.db.conn().execute(
+        "SELECT feedback_at FROM tracks WHERE id = ?", (tid,)).fetchone()["feedback_at"]
+    # Same rating, new notes — feedback value unchanged, so the stamp is preserved.
+    client.post(f"/api/tracks/{tid}/feedback", json={"feedback": 1, "notes": "still great"})
+    kept = client.db.conn().execute(
+        "SELECT feedback_at FROM tracks WHERE id = ?", (tid,)).fetchone()["feedback_at"]
+    assert kept == original
+
+
 def test_feedback_rejects_bad_rating_and_unknown_id(client):
     tid = _insert(client.db, youtube_id="feedbackccc")
     assert client.post(f"/api/tracks/{tid}/feedback", json={"feedback": 5}).status_code == 400
