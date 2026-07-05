@@ -55,9 +55,11 @@ def _rated_rows(conn) -> list[dict]:
 
     The columns match `taste._track_tags`/`discover._candidate_tags` (crowd `lastfm_tags` + LLM
     `subgenre`/`genre`/`mood`) plus `artist`/`bpm`/`feedback` — so a row can be fed straight to both
-    the deterministic profile builder and the pure scorer without reshaping."""
+    the deterministic profile builder and the pure scorer without reshaping. `reason_tags` (roadmap
+    #7) feeds the chip polarity signal in the *profile* build only; a held-out row is scored by its
+    `_candidate_tags` (which never reads chips), so the row's own chips cannot leak into its score."""
     rows = conn.execute(
-        "SELECT feedback, feedback_at, artist, bpm, lastfm_tags, subgenre, genre, mood "
+        "SELECT feedback, feedback_at, artist, bpm, lastfm_tags, subgenre, genre, mood, reason_tags "
         "FROM tracks WHERE feedback IN (-1, 1, 2) ORDER BY feedback_at DESC, id DESC"
     ).fetchall()
     return [dict(r) for r in rows]
@@ -69,7 +71,8 @@ def _loo_context(
     """Build a `ScoringContext` from a rated-row subset — the leave-one-out world for one held-out row.
 
     The DB-derived pieces of the production context are all rebuilt from `others` alone so the
-    held-out row leaks into none of them: the taste weights come from the deterministic floor over
+    held-out row leaks into none of them: the taste weights (incl. the roadmap #7 reason-chip
+    polarity signal, folded in from the `others` `reason_tags`) come from the deterministic floor over
     `others`, the dominant tempo bands from the liked tempos in `others`, and the novelty denominator
     (`library_counts`) from the tags in `others`. The roadmap #4 graph affinity is likewise built
     from the *others* profile weights against the (static) `similar_cache` — since the held-out row's
@@ -80,7 +83,11 @@ def _loo_context(
     over `feedback_at`), so the harness grades what the live scorer actually computes rather than an
     undecayed shadow of it."""
     profile = (
-        taste._deterministic_profile(others, halflife_days=cfg.discovery.taste_halflife_days)
+        taste._deterministic_profile(
+            others,
+            halflife_days=cfg.discovery.taste_halflife_days,
+            chip_weight=cfg.discovery.chip_weight,
+        )
         if others else taste.TasteProfile()
     )
     liked_bpms = [r["bpm"] for r in others if r["feedback"] in _POSITIVE and r["bpm"] is not None]

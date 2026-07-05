@@ -17,8 +17,9 @@ from cadence import eval as backtest
 from cadence.app import create_app
 
 
-def _row(feedback, *, artist=None, bpm=None, lastfm_tags=None, subgenre=None, genre=None, mood=None):
-    """A rated-track dict shaped exactly like eval._rated_rows yields (lastfm_tags is a JSON string)."""
+def _row(feedback, *, artist=None, bpm=None, lastfm_tags=None, subgenre=None, genre=None, mood=None,
+         reason_tags=None):
+    """A rated-track dict shaped exactly like eval._rated_rows yields (list cols are JSON strings)."""
     return {
         "feedback": feedback,
         "artist": artist,
@@ -27,6 +28,7 @@ def _row(feedback, *, artist=None, bpm=None, lastfm_tags=None, subgenre=None, ge
         "subgenre": subgenre,
         "genre": genre,
         "mood": mood,
+        "reason_tags": json.dumps(reason_tags) if reason_tags else None,
     }
 
 
@@ -102,6 +104,41 @@ def test_loo_excludes_held_out_row_from_graph_affinity(cfg):
     others_with_noisia = others_without_noisia + [_row(2, artist="Noisia", subgenre="dnb")]
     ctx_seen = backtest._loo_context(others_with_noisia, cfg, cache)
     assert ctx_seen.neighbor_affinity.get("neighbour x", 0.0) > 0.0
+
+
+def test_loo_excludes_held_out_row_own_chips(cfg):
+    # Roadmap #7 leakage guard: a held-out row's OWN reason chips must not shape the profile that
+    # scores it. A single 👎 pop track flagged too_poppy — holding it out leaves an empty "others"
+    # set, so the too_poppy → `pop` down-weight it would earn is absent and the row scores exactly the
+    # no-chip baseline. The chip only ever bites via *other* rows' ratings (see counterpart below).
+    rows = [_row(-1, artist="a", subgenre="pop", lastfm_tags=["pop"], reason_tags=["too_poppy"])]
+    scored = backtest.score_loo(rows, cfg)
+    assert scored[0][1] == 0.0     # empty "others" profile ⇒ nothing scored (no self-leak)
+
+    # Counterpart: with OTHER too_poppy rows in the set, the held-out pop track is legitimately
+    # pushed down (a real, leak-free signal) — so the guard above isn't just zeroing everything.
+    # A block of loved dnb bangers is the normalization peak, so the pop down-weight isn't pinned.
+    likes = [_row(2, artist=f"b{i}", subgenre="dnb", lastfm_tags=["dnb"]) for i in range(5)]
+    pop_with_chip = [_row(-1, artist=f"a{i}", subgenre="pop", lastfm_tags=["pop"],
+                          reason_tags=["too_poppy"]) for i in range(3)]
+    pop_plain = [_row(-1, artist=f"a{i}", subgenre="pop", lastfm_tags=["pop"]) for i in range(3)]
+    with_chip = backtest.score_loo(likes + pop_with_chip, cfg)
+    plain = backtest.score_loo(likes + pop_plain, cfg)
+    pop_w = next(s for fb, s in with_chip if fb == -1)
+    pop_p = next(s for fb, s in plain if fb == -1)
+    assert pop_w < pop_p    # the chip sharpens the pop down-weight, leak-free
+
+
+def test_chip_signal_holds_or_improves_auc_on_separable_set(cfg):
+    # A separable set where the disliked class is pop AND flagged too_poppy. Chips on must not
+    # regress the AUC vs chips off (the acceptance-gate invariant, in miniature).
+    rows = [_row(2, artist=f"g{i}", subgenre="dnb", lastfm_tags=["dnb"]) for i in range(5)]
+    rows += [_row(-1, artist=f"b{i}", subgenre="pop", lastfm_tags=["pop"], reason_tags=["too_poppy"])
+             for i in range(5)]
+    on = backtest.evaluate_rows(rows, cfg)["auc"]
+    off_cfg = dataclasses.replace(cfg, discovery=dataclasses.replace(cfg.discovery, chip_weight=0.0))
+    off = backtest.evaluate_rows(rows, off_cfg)["auc"]
+    assert on >= off
 
 
 # ---- calibration ------------------------------------------------------------
