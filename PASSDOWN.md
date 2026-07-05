@@ -7,73 +7,81 @@ the standing contracts/gotchas that still bite, and open deferred work. Compress
 
 ---
 
-## NOW / NEXT — UI/UX batch SHIPPED; next = ListenBrainz (R4 core is DONE)
+## NOW / NEXT — 2026-07-05 backlog batch MERGED; next = restart + smoke, then the roadmap
 
-**R4b shipped + deployed — the core recommendation engine is complete**
-(R1→R5→R2→R3→R3-followup→R4a→**R4b**). The two R-phase axes are both live: **sources** surface
-candidates (similar + tag round-robin in `discover.py`), **R4 ranks/filters** them by taste. New
-sources still just drop into the #22 round-robin and get ranked for free — keep that source-agnostic
-contract.
+**The entire open backlog shipped in one parallel-agent batch (2026-07-05).** Three feature
+branches were built concurrently by isolated agents in worktrees off the same `main`, then merged
+in order **#33 (docs) → #34 → #35 → #36** — zero manual conflict resolution despite all touching
+`config.py`/`config.example.toml`. Combined suite on `main` (`4fe3bf1`): **242 pass / 5 smoke
+deselected**. `uv sync` done (new dep: rapidfuzz). What landed:
 
-**▶ UI/UX batch SHIPPED 2026-06-08 — `PR #30` merged (`ui-ux-batch`) + a confirm-dialog follow-up
-(`ui-confirm-dialog`).** The pre-ListenBrainz UX polish the user wanted before adding a source
-(they're test-driving the recommender for a few days). All **UI-layer only, zero engine risk.**
-Suite **183 pass / 5 smoke deselected** (+3 in `test_dashboard.py`). What landed:
+1. **ListenBrainz candidate source — `PR #34`** (`discover-listenbrainz`, the planned post-R4
+   chunk). New `listenbrainz.py` client (mirrors `lastfm.py`: injectable HttpGet seam, best-effort
+   `[]`-on-failure) over the unkeyed **LB Radio** endpoint (`GET /1/explore/lb-radio`): a liked
+   artist → `artist:(…)` prompt, a liked tag → `tag:(…)` prompt; JSPF `creator`/`title` come back
+   name-resolved (no MBID pass needed). Two lazy generators in `discover.py` yield `(artist, title,
+   "listenbrainz:artist:<seed>"|"listenbrainz:tag:<tag>")` into the #22 round-robin under the shared
+   `refill_batch` budget — R4b ranks them with **zero new scoring code**. New
+   `discover.sources_available(cfg)` (Last.fm keyed OR LB enabled) replaced the bare
+   `cfg.lastfm.active` refill gate in discover/worker/app, so a Last.fm-less install can still
+   discover; `_prescore` generalized to read any `<provider>:tag:<tag>` provenance. `[listenbrainz]`
+   config (`enabled`/`radio_mode`/`num_radio_tracks`), **default OFF** (new outbound source = user
+   opt-in). No migration; deliberately no HTTP cache (LB Radio is generative per call — no
+   empty-vs-failed hazard exists).
 
-1. **Auditions out of the Library — Audition tab only.** New `exclude_auditions: bool=False` param on
-   `GET /api/tracks` → `(source_kind IS NULL OR source_kind != 'audition')`; `loadLibrary` always
-   sends it. Retired the redundant PR #28 Library stopgaps (the `🎧 audition` `srcBadge`/`.src-badge`
-   and the `#f-source` select + listener). Promotion now also **nulls `candidate_score`** (a kept
-   track joins the Library, where a stale audition rank is meaningless). The server `source_kind`
-   filter param stays (Audition tab + future sources use it).
+2. **Playlist monitoring — `PR #35`** (`playlist-monitoring`, the last Phase 4 leftover). Worker
+   idle-pass `_maybe_check_playlists` diffs each enabled playlist (the §6-reserved `playlists`
+   table — its reserved shape fit, no migration) against `var/archive.txt` and re-enqueues the delta
+   via `pipeline.expand_playlist` → the single §11 enqueue path. R3-refill-style scheduling: a
+   monotonic worker throttle + persistent per-playlist `last_checked_at` cooldown, stamped BEFORE
+   the expand (a transient failure doesn't re-fire every idle pass). Tracks are ordinary
+   `source_kind='manual'` ingest linked by the reserved `playlist_id` FK (`enqueue()` gained the
+   additive keyword-only param, set on INSERT only). API `GET/POST/PATCH/DELETE
+   /api/monitor/playlists` + `POST /api/monitor/check`; Settings-panel UI; `[monitor]` config
+   (`enabled`/`interval_sec`, default OFF). ⚠️ Spec-literal caveat: a **hard-deleted track still in
+   a monitored playlist gets re-fetched** (delete removes its archive.txt line) — suppression is a
+   deliberate open decision (Deferred).
 
-2. **Audition cards open the shared `#edit-modal`** (player + feedback + delete). New **"why this
-   track" panel** (`#edit-why`, `renderWhyPanel`): score · provenance · `score_why` reasoning, shown
-   only when `candidate_score` is non-null — built as its own extensible block (the seam to grow
-   later into a verbose reranker / chat over a music model; out of scope now). `get_track` now
-   attaches the derived `score_why` too (factored into `app._attach_score_why`, shared with the
-   list). Card keeps its inline player + thumbs for triage (both `stopPropagation`). Modal feedback
-   in the audition context refreshes the queue + closes.
+3. **Fuzzy + acoustic dedup — `PR #36`** (`dedup-fuzzy-chromaprint`). Two escalating tiers above
+   the exact-key layer. **Tier 2:** rapidfuzz `WRatio>=92` near-match on the cleaned "artist title"
+   key — tags-only evidence is weak and a false positive silently desyncs a track, so a hit only
+   **FLAGS** (new `dup_review` column, row stays `ready`), never demotes. **Tier 3:** Chromaprint
+   via a static `~/.local/bin/fpcalc` (v1.6.0 official static build — same approach as ffmpeg);
+   bit-error-rate compare over a bounded offset search (absorbs leading-silence/trim deltas);
+   `>=0.90` is real audio proof → auto-demote the later copy. Key decision: the exact key **stays**
+   in `fingerprint` (done-flag / rename-uniqueness semantics untouched); the raw print lives in the
+   new additive `acoustid_fingerprint` column. All dedup invariants preserved; fpcalc absent ⇒
+   behaves exactly as before. (The 1.5s test fixture is below Chromaprint's minimum length — that
+   IS the graceful-degradation path; the acoustic tests synthesize longer audio via ffmpeg.)
+   `[dedup]` config with tunable thresholds.
 
-3. **Dropped the auto preview-from-the-drop.** Audition player plays from 0:00 (no `#t=` fragment);
-   trim editor (`#trim-editor`) hidden for auditions, kept for Library/manual (cuts the *device*
-   export). `detect_drop`/`preview_start_sec` now unused by the UI — data left as-is (retire the pass
-   in a later cleanup; not load-bearing).
+4. **deno 2.9.1 installed** (no PR — the JS-runtime Deferred item, env-only). `~/.deno/bin/deno`
+   symlinked into `~/.local/bin/deno`, which is already first on the systemd units'
+   `Environment=PATH` — no unit change. The yt-dlp JS-runtime deprecation warning is **gone**
+   (verified with a real extraction in /tmp; archive.txt untouched). ⚠️ Surfaced a NEW follow-up:
+   this yt-dlp build (2026.03.17) wants the EJS "remote components" solver — "Signature/n challenge
+   solving failed: Some formats may be missing" (see Deferred).
 
-4. **Unrated-audition count badge on the Audition nav tab** via new `GET /api/discover/pending`
-   (`count_unrated_auditions`); `updateAuditionBadge()` runs on app start + after refill/rating. The
-   in-tab `#aud-count` "N waiting" stays.
+**⚠️ PENDING deploy:** needs a user `sudo systemctl restart cadence` — real code plus two new
+columns (`dup_review`, `acoustid_fingerprint`) migrate on restart. Live `config.toml` is already
+opted into `[listenbrainz].enabled=true` + `[monitor].enabled=true` (2026-07-05, validated via
+tomllib + `load_config()`; NB the first hand-edit used `[section] key = v` on ONE line, which
+tomllib rejects — table headers must be alone on their line). **Smoke after restart:** Settings
+shows the Monitored-playlists panel; a refill yields `listenbrainz:` provenance in the why-panel;
+register one playlist and confirm only new videos enqueue; worker log shows the monitor pass.
 
-5. **Custom confirm dialog** (`ui-confirm-dialog` branch — the follow-up): replaced `window.confirm`
-   in `deleteTrack` with our own styled modal (`#confirm-modal` + `confirmDialog()` → `Promise<bool>`,
-   Esc/backdrop = cancel, Enter = OK). Firefox lets you permanently silence the native dialog ("don't
-   show again"), which silently breaks destructive confirms — the user hit exactly that. Also fixed a
-   latent bug from item 2: deleting an audition from the shared modal now refreshes the audition list
-   + badge (not the Library, which excludes it).
-
-6. **Cadence favicon + header logo mark** (`branding-favicon-logo` branch, `PR #32`): added
-   `src/cadence/static/favicon.svg` — a beat/pulse spike glyph (navy `#06243a` polyline) on an
-   accent-blue rounded tile (`cad-tile` gradient `#54b3ff`→`#3ea6ff`, matching the "Sync now" button)
-   — and wired a matching header logo mark into `index.html`. Pure branding, no behaviour change.
-
-**✅ SHIPPED + DEPLOYED.** All three UI PRs are merged to `main` — `PR #30` (`ui-ux-batch`),
-`PR #31` (`ui-confirm-dialog`), `PR #32` (`branding-favicon-logo`) — and the live service was
-**restarted 2026-06-14** (`systemctl` active since), so the whole batch is running in production. The
-deploy was static assets + a little Python; the §6 `no-cache` middleware forces browser revalidation,
-so no hard-refresh was needed. **Smoke for any future static change** (`sudo systemctl restart
-cadence`, user-run — sudoers blocks the agent): auditions vanish from the Library (Audition tab only),
-an audition card click opens the modal with the "why this track" panel, the nav-tab count badge
-shows, a Delete pops our own styled box (no native confirm), and the favicon/header logo render.
-
-**▶ THEN = ListenBrainz candidate source.** User is manually re-cleaning the handful of pre-seeding
-auditions that got channel-as-artist names — no backfill code needed.
-
-**Next chunk = candidate-source diversification → ListenBrainz** (the planned post-R4 chunk — see
-Deferred for the full decision). It's a new `discover.py` generator yielding `(artist, title,
-"listenbrainz:…")` tuples into the existing round-robin; R4b ranks its output with zero new scoring
-code, and `enqueue(..., artist=, title=)` seeding works for it for free. CC0, different Cloudflare
-graph than Last.fm; Deezer is the fallback. YouTube/Spotify rec APIs are closed (dead). After that:
-playlist monitoring (last Phase 4 leftover, also Deferred).
+**▶ THEN = the rec-engine roadmap** (4-lens brainstorm + synthesis, 2026-07-05 — full doc at
+`~/cadence-rec-engine-roadmap.md`, keep it out of the repo). Governing constraint: ~52 ratings, so
+**instrument before adding cleverness**. Headline sequence: (1) offline back-test/calibration
+harness (leave-one-out AUC over the rated set via the pure `score_candidate`; calibrated
+percentiles for the why-panel), (2) audition outcome ledger + per-provenance keep-rate — items 1+2
+are the instruments that judge whether ListenBrainz converts, so they land FIRST; (3) rating
+timestamps + recency decay (fixes a real bug: `taste._gather_rated` uses `id DESC` ingest order as
+a recency proxy), (4) Last.fm graph-affinity scoring term (fills the cold-artist `artist_term=0`
+hole from the existing `lastfm_similar_cache`), (5) batch triage flow, (6) preview play/skip
+telemetry, (7) reason-chip polarity, (8) librosa acoustic taste vector. Explicitly rejected for
+now (gated on ledger evidence / more ratings): LLM reranker, explore/exploit tuning, MusicBrainz
+label mining, pairwise duels, auto-tuned weights.
 
 **R4b — how the scorer works** (`discover.py`, for when you extend it):
 `score = Σ tag_weight(candidate tags) + artist_weight(artist) + harmonic-fit + novelty`, written to
@@ -99,12 +107,10 @@ artist, bpm, ctx)` is the pure, testable core.
 **Signal volume (checked 2026-06-06):** live DB has **52 rated tracks** (11 👍 / 12 🔥 / 29 👎) over
 242 total — enough for ranking to bite.
 
-**Deploy status:** everything R-phase (R4a + R4b ranking + the audition badge/filter + the seeding
-fix, #26/#27/#28) is **merged and deployed** — live as of the 2026-06-06 restart. **PENDING deploy:**
-the UI/UX batch (`PR #30`, merged to `main`) and the `ui-confirm-dialog` follow-up (not yet merged) —
-see the NOW/NEXT block: merge `ui-confirm-dialog`, then `sudo systemctl restart cadence`. (Reminder
-for static-asset changes: the §6 `no-cache` middleware forces browser revalidation, so a hard-refresh
-shouldn't be needed if the UI looks stale — check that middleware first.)
+**Deploy status:** everything through `PR #36` is merged to `main`; the live service is still on
+pre-batch code — **restart pending**, see the NOW/NEXT block. (Reminder for static-asset changes:
+the §6 `no-cache` middleware forces browser revalidation, so a hard-refresh shouldn't be needed if
+the UI looks stale — check that middleware first.)
 
 ---
 
@@ -171,9 +177,10 @@ shouldn't be needed if the UI looks stale — check that middleware first.)
 
 ## Standing gotchas (env, LLM, tests)
 
-- **`PATH="$HOME/.local/bin:$PATH"` is required** — `uv`, `ffmpeg`, `gh`, `yt-dlp`, and the librosa
-  BPM decode all live there; a bare shell lacks it (symptom: `binary not found: ffmpeg` /
-  `uv: command not found`). systemd units set it via `Environment=`.
+- **`PATH="$HOME/.local/bin:$PATH"` is required** — `uv`, `ffmpeg`, `gh`, `yt-dlp`, `fpcalc`,
+  `deno` (symlink → `~/.deno/bin/deno`; must persist), and the librosa BPM decode all live there; a
+  bare shell lacks it (symptom: `binary not found: ffmpeg` / `uv: command not found`). systemd
+  units set it via `Environment=`.
 - **After ANY code change: `sudo systemctl restart cadence`** — NOT a hand-launched `uv run
   cadence` (it traps you on stale in-memory code; cost two debugging detours). The dashboard
   can't restart itself (sudoers only allows the sync oneshot).
@@ -216,30 +223,48 @@ shouldn't be needed if the UI looks stale — check that middleware first.)
 
 ## Deferred — open
 
-- [ ] **Candidate-source diversification → ListenBrainz (the planned post-R4 chunk).** The
-      originally-planned scrapers (RYM/Bandcamp/1001tracklists) are all Cloudflare/JS-gated (probed
-      2026-06-06) and were replaced by the Last.fm tag source. The one vector Last.fm can't
-      replicate is **1001tracklists DJ-set mining** (curated tracklists). Decision (2026-06-06):
-      add **ListenBrainz** (CC0, different CF graph) as a `discover.py` generator after R4; Deezer
-      as fallback; YouTube/Spotify rec APIs are closed (dead). A headless browser (Playwright) for
-      DJ-set mining stays a last resort — fights the minimal-deps/single-serial-worker ethos. Don't
-      build until the tag + LB sources have been used enough to know DJ-set mining is actually missed.
-- [ ] **Playlist monitoring (last Phase 4 leftover).** A timer that diffs each enabled YouTube
-      playlist vs `archive.txt` and re-enqueues the delta via `/enqueue_playlist` (reuse
-      `expand_playlist`). The §6 `playlists` table is reserved for this monitoring source of truth
-      (distinct from `saved_playlists`, which is the BPM-band membership store).
-- [ ] **Install a JS runtime for yt-dlp (hardening).** yt-dlp warns extraction without a JS runtime
-      is deprecated (some formats may be missing). Works today. Fix (no sudo): `curl -fsSL
-      https://deno.land/install.sh | sh`, then re-test a download.
-- [ ] **Chromaprint / fuzzy dedup (harder path).** v1 catches same-song re-uploads via cleaned
-      tags only. Acoustic dedup needs Chromaprint (`pyacoustid` + the `fpcalc` binary — not
-      installed, no apt; find a static build like ffmpeg). rapidfuzz near-match is a lighter middle
-      option. Store the print in `fingerprint` when built.
+- [ ] **Rec-engine roadmap** (2026-07-05 brainstorm, full doc at `~/cadence-rec-engine-roadmap.md`):
+      back-test harness → outcome ledger → rating timestamps/decay → graph-affinity term → batch
+      triage → preview telemetry → reason-chip polarity → acoustic taste vector. Harness + ledger
+      land first (they're the instruments that judge everything else, incl. ListenBrainz keep-rate).
+- [ ] **`dup_review` dashboard surfacing.** PR #36 flags fuzzy near-dupes in the new `dup_review`
+      column but nothing shows them yet — needs a "possible duplicate of #N" chip + a resolve
+      (dismiss / confirm-demote) action.
+- [ ] **Acoustic fingerprint backfill.** Tracks ingested before fpcalc landed have
+      `acoustid_fingerprint=NULL` and never acoustically match — a one-shot idle backfill pass
+      (same worker done-flag pattern) would cover the existing library.
+- [ ] **Monitor vs hard-delete.** Playlist monitoring re-fetches a hard-deleted track that's still
+      in a monitored playlist (delete removes its `archive.txt` line — spec-literal behavior).
+      Decide whether deleted-track suppression (e.g. a tombstone list) is wanted once monitoring
+      has been used for a while.
+- [ ] **yt-dlp EJS remote-components solver.** With deno installed the old JS-runtime warning is
+      gone, but the 2026.03.17 build reports "Signature/n challenge solving failed: Some formats may
+      be missing" — either let the yt-dlp update timer bump to a current release or pass
+      `--remote-components ejs:github` in the app's invocation.
+- [ ] **1001tracklists DJ-set mining (headless-browser last resort).** Unchanged: RYM/Bandcamp/
+      1001tracklists are Cloudflare/JS-gated (probed 2026-06-06); Playwright fights the
+      minimal-deps/single-serial-worker ethos. Now additionally gated on the outcome ledger showing
+      the LB + tag sources actually miss DJ-set material.
 
 ---
 
 ## Release ledger (newest first — full detail in git / Cadence.md)
 
+- **Fuzzy + acoustic dedup.** `PR #36` (`dedup-fuzzy-chromaprint`; built in the 2026-07-05
+  parallel-agent batch with #34/#35 — merged same day, combined suite **242**). rapidfuzz
+  `WRatio>=92` flag-only tier (new `dup_review` column, no auto-demote) + Chromaprint auto-demote
+  tier (static fpcalc 1.6.0 in `~/.local/bin`, BER `>=0.90`, bounded offset search). Exact key
+  stays in `fingerprint`; raw print in new additive `acoustid_fingerprint`. `[dedup]` config;
+  degrades to exact-only without fpcalc. Suite 196 standalone.
+- **Playlist monitoring.** `PR #35` (`playlist-monitoring`) — the last Phase 4 leftover. Worker
+  idle-pass diffs enabled `playlists` rows vs `archive.txt` → §11 enqueue (additive `playlist_id`
+  FK param on `enqueue()`); pre-stamped per-playlist cooldown; `/api/monitor/*` + Settings panel;
+  `[monitor]` config, off by default. No migration (reserved table shape fit). Suite 209 standalone.
+- **ListenBrainz candidate source.** `PR #34` (`discover-listenbrainz`) — the planned post-R4
+  chunk. `listenbrainz.py` (LB Radio `/1/explore/lb-radio`, unkeyed, name-resolved JSPF) + artist/
+  tag generators into the #22 round-robin; `discover.sources_available()` replaces the bare lastfm
+  refill gate; `_prescore` provider-generalized. `[listenbrainz]` config, off by default. No
+  migration, no cache. Suite 203 standalone (20 new).
 - **Branding — favicon + header logo.** `PR #32` (`branding-favicon-logo`). Added
   `static/favicon.svg` (beat/pulse spike glyph, navy `#06243a` on the `cad-tile` accent-blue gradient)
   + a matching header logo mark in `index.html`. Branding only, zero behaviour change. Deployed via
