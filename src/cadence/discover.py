@@ -466,6 +466,16 @@ def _dominant_bands(conn, cfg: Config) -> list[tuple[float, float, float]]:
             "SELECT bpm FROM tracks WHERE feedback IN (1, 2) AND bpm IS NOT NULL"
         )
     ]
+    return dominant_bands_from_bpms(bpms, cfg)
+
+
+def dominant_bands_from_bpms(bpms, cfg: Config) -> list[tuple[float, float, float]]:
+    """Pure peak-normalized dominant-band computation from a bag of liked-track tempos.
+
+    Factored out of `_dominant_bands` so the offline back-test harness (`eval.py`) can build a
+    leave-one-out `ScoringContext` from an in-memory row subset using the *exact* production band
+    logic, without a DB round-trip. Empty input (no liked tempos) yields an empty list (harmonic
+    fit becomes a no-op)."""
     if not bpms:
         return []
     counts: list[tuple[float, float, int]] = []

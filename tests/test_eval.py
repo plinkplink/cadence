@@ -1,0 +1,194 @@
+"""Offline back-test + calibration harness tests (eval.py).
+
+Deterministic and offline: the harness always uses the deterministic taste floor (no LLM), so a
+synthetic library with cleanly separable liked/disliked tags is enough to assert the whole chain —
+the leave-one-out anti-leakage guard, the ranking AUC, calibration monotonicity, and the degenerate
+edge cases. These are the permanent regression guards for every future scoring change.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+
+from fastapi.testclient import TestClient
+
+from cadence import eval as backtest
+from cadence.app import create_app
+
+
+def _row(feedback, *, artist=None, bpm=None, lastfm_tags=None, subgenre=None, genre=None, mood=None):
+    """A rated-track dict shaped exactly like eval._rated_rows yields (lastfm_tags is a JSON string)."""
+    return {
+        "feedback": feedback,
+        "artist": artist,
+        "bpm": bpm,
+        "lastfm_tags": json.dumps(lastfm_tags) if lastfm_tags else None,
+        "subgenre": subgenre,
+        "genre": genre,
+        "mood": mood,
+    }
+
+
+def _separable(n_each=6):
+    """n_each liked (tag 'neurofunk') + n_each disliked (tag 'pop') — cleanly separable classes."""
+    rows = [_row(2, artist=f"good{i}", subgenre="neurofunk") for i in range(n_each)]
+    rows += [_row(-1, artist=f"bad{i}", subgenre="pop") for i in range(n_each)]
+    return rows
+
+
+# ---- ranking AUC ------------------------------------------------------------
+
+
+def test_separable_library_scores_well_above_chance(cfg):
+    # The permanent regression guard: when likes/dislikes carry clearly different tags, the LOO
+    # ranking AUC must show real separation (> 0.5), not a coin flip.
+    result = backtest.evaluate_rows(_separable(), cfg)
+    assert result["n"] == 12
+    assert result["n_pos"] == 6 and result["n_neg"] == 6
+    assert result["auc"] is not None
+    assert result["auc"] > 0.5          # separation exists
+    assert result["auc"] == 1.0         # and here it's perfect (disjoint tags)
+
+
+def test_auc_is_half_when_signal_is_pure_noise(cfg):
+    # Both classes share the *same* tag → LOO gives every held-out row an identical score → the AUC
+    # collapses to 0.5 (all ties). Proves the metric isn't silently biased upward.
+    rows = [_row(2, subgenre="same") for _ in range(4)] + [_row(-1, subgenre="same") for _ in range(4)]
+    assert backtest.evaluate_rows(rows, cfg)["auc"] == 0.5
+
+
+# ---- leave-one-out leakage guard -------------------------------------------
+
+
+def test_loo_excludes_held_out_row_from_profile_and_novelty(cfg):
+    # Two 🔥 tracks with *disjoint* unique tags. Under honest LOO, each held-out row's own tag is
+    # absent from the profile built on the other → its tag term AND novelty term are both zero, so
+    # the row cannot inflate its own score. A leak would give each a positive self-score.
+    rows = [_row(2, artist="a", subgenre="alpha"), _row(2, artist="b", subgenre="beta")]
+    scored = backtest.score_loo(rows, cfg)
+    assert [s for _, s in scored] == [0.0, 0.0]
+
+
+def test_loo_profile_still_credits_shared_tags(cfg):
+    # Sanity counterpart: when the held-out row's tag IS shared by the others, LOO legitimately
+    # credits it (the signal is real, not self-referential) — so the guard above isn't just zeroing
+    # everything.
+    rows = [_row(2, subgenre="shared") for _ in range(3)]
+    scored = backtest.score_loo(rows, cfg)
+    assert all(s > 0 for _, s in scored)
+
+
+def test_loo_context_bands_exclude_held_out_bpm(cfg):
+    # A held-out row's own BPM must not seed the dominant-band context that scores it. With a single
+    # liked track, the LOO "others" set is empty → no bands → its harmonic term is zero.
+    rows = [_row(2, subgenre="x", bpm=174)]
+    _, score = backtest.score_loo(rows, cfg)[0]
+    assert score == 0.0     # empty profile + empty bands + no novelty ⇒ nothing to score
+
+
+# ---- calibration ------------------------------------------------------------
+
+
+def test_calibration_deciles_are_monotone(cfg):
+    cal = backtest.evaluate_rows(_separable(8), cfg)["calibration"]
+    deciles = cal["deciles"]
+    assert len(deciles) == 11
+    assert deciles == sorted(deciles)               # non-decreasing by construction
+
+
+def test_calibration_isotonic_plike_is_monotone(cfg):
+    cal = backtest.evaluate_rows(_separable(8), cfg)["calibration"]
+    ps = [p for _, p in cal["iso"]]
+    assert ps == sorted(ps)                          # isotonic P(like) never decreases
+
+
+def test_score_percentile_and_label_track_the_distribution(cfg):
+    cal = backtest.evaluate_rows(_separable(8), cfg)["calibration"]
+    lo, hi = cal["deciles"][0], cal["deciles"][-1]
+    assert backtest.score_percentile(hi, cal) == 100.0
+    assert backtest.score_percentile(lo, cal) == 0.0
+    assert backtest.score_label(hi, cal) == "≈ top-decile match"
+    assert backtest.score_label(lo, cal) == "≈ lower half"
+    # Uncalibrated ⇒ no label (the API falls back to the raw score).
+    assert backtest.score_label(1.0, {}) is None
+    assert backtest.score_percentile(None, cal) is None
+
+
+# ---- degenerate / empty cases ----------------------------------------------
+
+
+def test_zero_ratings_returns_gracefully(cfg):
+    result = backtest.evaluate_rows([], cfg)
+    assert result["n"] == 0
+    assert result["auc"] is None
+    assert result["calibration"] == {}
+
+
+def test_one_rating_has_no_auc_but_does_not_crash(cfg):
+    result = backtest.evaluate_rows([_row(2, subgenre="x")], cfg)
+    assert result["n"] == 1
+    assert result["auc"] is None                     # no negative class to separate against
+    assert result["calibration"]["deciles"]          # a trivial (flat) calibration still builds
+
+
+def test_all_same_sign_has_no_auc(cfg):
+    result = backtest.evaluate_rows([_row(2, subgenre="x"), _row(1, subgenre="y")], cfg)
+    assert result["auc"] is None                     # positives only ⇒ nothing to rank against
+
+
+# ---- persistence + API wiring ----------------------------------------------
+
+
+def _insert(db, feedback, *, youtube_id, subgenre=None, artist=None, bpm=None):
+    now = "2026-01-01T00:00:00+00:00"
+    db.conn().execute(
+        "INSERT INTO tracks (youtube_id, source_url, raw_title, artist, bpm, subgenre, "
+        "feedback, status, source_kind, created_at, updated_at) "
+        "VALUES (?, ?, 'raw', ?, ?, ?, ?, 'ready', 'manual', ?, ?)",
+        (youtube_id, f"https://y/{youtube_id}", artist, bpm, subgenre, feedback, now, now),
+    )
+    db.conn().commit()
+
+
+def test_recompute_and_store_persists_and_loads(db, cfg):
+    for i in range(4):
+        _insert(db, 2, youtube_id=f"good{i:07d}", subgenre="neurofunk")
+        _insert(db, -1, youtube_id=f"bad{i:08d}", subgenre="pop")
+    result = backtest.recompute_and_store(db, cfg)
+    assert result["auc"] == 1.0
+
+    loaded = backtest.load_eval(db.conn())
+    assert loaded["has_eval"] is True
+    assert loaded["auc"] == 1.0
+    assert loaded["n"] == 8 and loaded["n_pos"] == 4 and loaded["n_neg"] == 4
+    assert loaded["computed_at"]
+    assert loaded["calibration"]["deciles"] == sorted(loaded["calibration"]["deciles"])
+
+
+def test_empty_db_load_is_neutral(db):
+    loaded = backtest.load_eval(db.conn())
+    assert loaded["has_eval"] is False
+    assert loaded["auc"] is None
+    assert loaded["n"] == 0
+
+
+def test_taste_profile_endpoint_surfaces_eval(db, cfg):
+    cfg = dataclasses.replace(cfg, llm=dataclasses.replace(cfg.llm, base_url=""))  # floor only, no LLM
+    for i in range(3):
+        _insert(db, 2, youtube_id=f"good{i:07d}", subgenre="neurofunk")
+        _insert(db, -1, youtube_id=f"bad{i:08d}", subgenre="pop")
+
+    class _NoopWorker:
+        def start(self): ...
+        def stop(self, timeout=10.0): ...
+        def notify(self): ...
+
+    app = create_app(cfg, worker=_NoopWorker())
+    with TestClient(app) as c:
+        # A manual rebuild runs the back-test at the same seam the worker uses.
+        rebuilt = c.post("/api/settings/taste-profile/rebuild").json()
+        assert rebuilt["eval"]["has_eval"] is True
+        assert rebuilt["eval"]["auc"] == 1.0
+        got = c.get("/api/settings/taste-profile").json()
+        assert got["eval"]["auc"] == 1.0 and got["eval"]["n"] == 6

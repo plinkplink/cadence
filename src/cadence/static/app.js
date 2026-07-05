@@ -367,9 +367,11 @@ function renderWhyPanel(t) {
   const cls = s > 0 ? 'score-pos' : s < 0 ? 'score-neg' : '';
   const prov = t.discovered_via ? provenance(t.discovered_via) : 'discovered candidate';
   const reason = t.score_why ? `<div class="why-reason">${esc(t.score_why)}</div>` : '';
+  // Roadmap #1: the calibrated decile label ("≈ top-decile match"), keeping the raw score alongside.
+  const label = t.score_label ? `<span class="why-pct muted">${esc(t.score_label)}</span>` : '';
   panel.innerHTML =
     `<div class="why-head">Why this audition` +
-    `<span class="why-score ${cls}">★ ${s.toFixed(2)}</span></div>` +
+    `<span class="why-score ${cls}">★ ${s.toFixed(2)}</span>${label}</div>` +
     `<div class="why-prov muted">discovered ${prov}</div>` + reason;
   panel.classList.remove('hidden');
 }
@@ -522,7 +524,8 @@ function scoreLine(t) {
   const s = Number(t.candidate_score);
   const cls = s > 0 ? 'score-pos' : s < 0 ? 'score-neg' : '';
   const why = t.score_why ? ` · ${esc(t.score_why)}` : '';
-  return `<div class="score muted ${cls}" title="${esc(t.score_why || '')}">★ ${s.toFixed(2)}${why}</div>`;
+  const label = t.score_label ? ` · ${esc(t.score_label)}` : '';   // roadmap #1 calibrated decile
+  return `<div class="score muted ${cls}" title="${esc(t.score_why || '')}">★ ${s.toFixed(2)}${label}${why}</div>`;
 }
 
 function renderAuditions() {
@@ -690,8 +693,14 @@ async function loadTaste() {
     $('#taste-prose').textContent = d.profile_md || 'No profile yet.';
     $('#taste-weights').innerHTML =
       renderWeights(d.tag_weights, 'tags') + renderWeights(d.artist_weights, 'artists');
+    const ev = d.eval || {};
+    // Roadmap #1: the offline leave-one-out back-test. AUC needs both 👍 and 👎 present.
+    const auc = ev.has_eval && ev.auc != null
+      ? `back-test AUC ${Number(ev.auc).toFixed(2)} · n=${ev.n} (${ev.n_pos}+/${ev.n_neg}−)`
+      : (ev.has_eval ? `back-test n=${ev.n} (need 👍 and 👎 for AUC)` : '');
     $('#taste-meta').textContent =
-      (d.has_profile ? '' : '(not built yet) ') + `· ${d.ratings_since_profile} new rating(s) since last build`;
+      (d.has_profile ? '' : '(not built yet) ') + `· ${d.ratings_since_profile} new rating(s) since last build`
+      + (auc ? ` · ${auc}` : '');
   } catch (e) { toast(`taste: ${e.message}`, true); }
 }
 $('#taste-rebuild').addEventListener('click', async () => {

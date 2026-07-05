@@ -192,6 +192,7 @@ button.icon:hover { color: var(--fg); background: var(--panel-2); }
 .edit-why .why-score { font-size: 13px; color: var(--muted); }
 .edit-why .why-score.score-pos { color: #6cc070; }
 .edit-why .why-score.score-neg { color: #c06c6c; }
+.edit-why .why-pct { font-size: 12px; padding: 1px 6px; border-radius: 8px; background: rgba(255,255,255,.06); }
 .edit-why .why-prov { font-size: 12px; font-style: italic; margin-top: 3px; }
 .edit-why .why-reason { font-size: 12px; margin-top: 6px; line-height: 1.5; }
 .lf-tags { display: inline-flex; flex-wrap: wrap; gap: 4px; vertical-align: middle; }
