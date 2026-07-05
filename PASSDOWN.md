@@ -7,89 +7,71 @@ the standing contracts/gotchas that still bite, and open deferred work. Compress
 
 ---
 
-## NOW / NEXT — 2026-07-05 backlog batch MERGED; next = restart + smoke, then the roadmap
+## NOW / NEXT — roadmap 1–5+7 SHIPPED (PRs #38–#43); next = #6/#8, graph unlock, chip vocab v2
 
-**The entire open backlog shipped in one parallel-agent batch (2026-07-05).** Three feature
-branches were built concurrently by isolated agents in worktrees off the same `main`, then merged
-in order **#33 (docs) → #34 → #35 → #36** — zero manual conflict resolution despite all touching
-`config.py`/`config.example.toml`. Combined suite on `main` (`4fe3bf1`): **242 pass / 5 smoke
-deselected**. `uv sync` done (new dep: rapidfuzz). What landed:
+**2026-07-05 was a three-wave build day, all parallel agents in worktrees, one branch+PR each,
+merged same-day** (details in the Release ledger): the **backlog batch** (#34 ListenBrainz / #35
+playlist monitoring / #36 fuzzy+acoustic dedup + deno install), then **rec-engine roadmap items
+1–4** (#39 back-test harness / #38 outcome ledger / #40 rating timestamps+decay / #41
+graph-affinity term), then **items 5+7** (#43 batch triage / #42 reason-chip polarity). `main`
+`eb27590`, suite **308 pass / 5 smoke deselected**. Cross-PR conflicts were rare and trivially
+additive (an import line, config blocks, an eval.py docstring).
 
-1. **ListenBrainz candidate source — `PR #34`** (`discover-listenbrainz`, the planned post-R4
-   chunk). New `listenbrainz.py` client (mirrors `lastfm.py`: injectable HttpGet seam, best-effort
-   `[]`-on-failure) over the unkeyed **LB Radio** endpoint (`GET /1/explore/lb-radio`): a liked
-   artist → `artist:(…)` prompt, a liked tag → `tag:(…)` prompt; JSPF `creator`/`title` come back
-   name-resolved (no MBID pass needed). Two lazy generators in `discover.py` yield `(artist, title,
-   "listenbrainz:artist:<seed>"|"listenbrainz:tag:<tag>")` into the #22 round-robin under the shared
-   `refill_batch` budget — R4b ranks them with **zero new scoring code**. New
-   `discover.sources_available(cfg)` (Last.fm keyed OR LB enabled) replaced the bare
-   `cfg.lastfm.active` refill gate in discover/worker/app, so a Last.fm-less install can still
-   discover; `_prescore` generalized to read any `<provider>:tag:<tag>` provenance. `[listenbrainz]`
-   config (`enabled`/`radio_mode`/`num_radio_tracks`), **default OFF** (new outbound source = user
-   opt-in). No migration; deliberately no HTTP cache (LB Radio is generative per call — no
-   empty-vs-failed hazard exists).
+**Deploy state:** **#34–#41 are LIVE** (user restarted after #41; config.toml opted into
+`[listenbrainz]` + `[monitor]`, both validated). **#42/#43 are merged but NOT deployed** — the
+next `sudo systemctl restart cadence` picks them up (code+config only, no migration). Smoke for
+that restart: the Audition tab shows the triage-list toggle and j/k/f/x/d keys work; a rating with
+chips still round-trips; `GET /api/discover/metrics` serves.
 
-2. **Playlist monitoring — `PR #35`** (`playlist-monitoring`, the last Phase 4 leftover). Worker
-   idle-pass `_maybe_check_playlists` diffs each enabled playlist (the §6-reserved `playlists`
-   table — its reserved shape fit, no migration) against `var/archive.txt` and re-enqueues the delta
-   via `pipeline.expand_playlist` → the single §11 enqueue path. R3-refill-style scheduling: a
-   monotonic worker throttle + persistent per-playlist `last_checked_at` cooldown, stamped BEFORE
-   the expand (a transient failure doesn't re-fire every idle pass). Tracks are ordinary
-   `source_kind='manual'` ingest linked by the reserved `playlist_id` FK (`enqueue()` gained the
-   additive keyword-only param, set on INSERT only). API `GET/POST/PATCH/DELETE
-   /api/monitor/playlists` + `POST /api/monitor/check`; Settings-panel UI; `[monitor]` config
-   (`enabled`/`interval_sec`, default OFF). ⚠️ Spec-literal caveat: a **hard-deleted track still in
-   a monitored playlist gets re-fetched** (delete removes its archive.txt line) — suppression is a
-   deliberate open decision (Deferred).
+**The measurement layer is the big shift — every scoring change now has an acceptance gate:**
+- **`eval.py` (#39):** leave-one-out AUC over all rated tracks using the production
+  `score_candidate` + deterministic profile floor (LLM skipped; held-out row excluded from profile
+  AND ScoringContext AND neighbor affinity). Persists `taste_auc`/`taste_calibration_json` in
+  `settings`; recomputed at every profile rebuild; why-panel shows calibrated deciles.
+  **Live baseline: AUC 0.6182, n=270 (68 pos / 202 neg).** Validate on a **/tmp copy** of the live
+  DB — never write `var/cadence.db`.
+- **`outcomes.py` (#38):** append-only `audition_outcomes` ledger (kept/rejected/deleted, score
+  snapshotted BEFORE promotion NULLs it, provenance). `GET /api/discover/metrics` + "Discovery
+  performance" Settings panel: keep-rate, 30-day trend, per-provenance breakdown — this is what
+  judges whether ListenBrainz converts. Ledger starts empty (old verdicts unrecoverable).
 
-3. **Fuzzy + acoustic dedup — `PR #36`** (`dedup-fuzzy-chromaprint`). Two escalating tiers above
-   the exact-key layer. **Tier 2:** rapidfuzz `WRatio>=92` near-match on the cleaned "artist title"
-   key — tags-only evidence is weak and a false positive silently desyncs a track, so a hit only
-   **FLAGS** (new `dup_review` column, row stays `ready`), never demotes. **Tier 3:** Chromaprint
-   via a static `~/.local/bin/fpcalc` (v1.6.0 official static build — same approach as ffmpeg);
-   bit-error-rate compare over a bounded offset search (absorbs leading-silence/trim deltas);
-   `>=0.90` is real audio proof → auto-demote the later copy. Key decision: the exact key **stays**
-   in `fingerprint` (done-flag / rename-uniqueness semantics untouched); the raw print lives in the
-   new additive `acoustid_fingerprint` column. All dedup invariants preserved; fpcalc absent ⇒
-   behaves exactly as before. (The 1.5s test fixture is below Chromaprint's minimum length — that
-   IS the graceful-degradation path; the acoustic tests synthesize longer audio via ffmpeg.)
-   `[dedup]` config with tunable thresholds.
+**Gate verdicts so far:** chip polarity (#42) **passed** — 0.6182 → **0.6192** at the shipped
+`[discovery].chip_weight=1.0` (monotone to 0.6217 @ 3.0; kept 1.0 to avoid overfitting n=270).
+Graph affinity (#41) **failed and ships OFF** (`graph_bonus=0.0`): best tuned Δ was +0.0005
+(noise). Root cause, not a dead end: `lastfm_similar_cache` only holds **liked** seeds'
+neighbourhoods (11 lists; 2 disliked artists covered), and downvoted auditions were themselves
+drawn from those neighbourhoods — negatives actually sit *closer* (mean affinity +0.093 vs +0.077).
+**The unlock is to seed disliked artists' similar lists into the cache, re-run the gate, and flip
+`graph_bonus` if it clears** (see Deferred).
 
-4. **deno 2.9.1 installed** (no PR — the JS-runtime Deferred item, env-only). `~/.deno/bin/deno`
-   symlinked into `~/.local/bin/deno`, which is already first on the systemd units'
-   `Environment=PATH` — no unit change. The yt-dlp JS-runtime deprecation warning is **gone**
-   (verified with a real extraction in /tmp; archive.txt untouched). ⚠️ Surfaced a NEW follow-up:
-   this yt-dlp build (2026.03.17) wants the EJS "remote components" solver — "Signature/n challenge
-   solving failed: Some formats may be missing" (see Deferred).
+**Also shipped in the wave (quick recall):** `feedback_at` column + 180d half-life decay
+(floor 0.25×; legacy undated ratings sit at the floor; fixed `_gather_rated`'s id-order-as-recency
+bug — #40). One verdict write path: `_rate_track`/`_delete_track_row` helpers behind the feedback,
+delete, AND new `POST /api/discover/verdict-batch` endpoints; batch bumps `ratings_since_profile`
+ONCE (#43). Triage list mode with keyboard + bulk drop-below-score / kill-this-seed (#43).
+`taste.REASON_CHIPS` polarity map, JS↔Python consistency-tested (#42).
 
-**⚠️ PENDING deploy:** needs a user `sudo systemctl restart cadence` — real code plus two new
-columns (`dup_review`, `acoustid_fingerprint`) migrate on restart. Live `config.toml` is already
-opted into `[listenbrainz].enabled=true` + `[monitor].enabled=true` (2026-07-05, validated via
-tomllib + `load_config()`; NB the first hand-edit used `[section] key = v` on ONE line, which
-tomllib rejects — table headers must be alone on their line). **Smoke after restart:** Settings
-shows the Monitored-playlists panel; a refill yields `listenbrainz:` provenance in the why-panel;
-register one playlist and confirm only new videos enqueue; worker log shows the monitor pass.
+**▶ NEXT (open, in rough order):** (a) **chip vocabulary v2** — live-data probe (2026-07-05)
+shows `wrong_energy` is 24× and nearly always means *too mellow* (LLM-distilled cousins:
+too_calm/too_chill/sleepy/low_energy/too_soft), `no_soundtracks`/`indie` chips directly match
+frequent crowd tags (soundtrack 26×, indie 44×), and the LLM invents synonym pairs
+(not_for_running vs not_good_for_running) — design discussion with the user in progress;
+(b) **graph-term unlock** (disliked-seed cache coverage, above); (c) roadmap **#6** preview
+play/skip telemetry (reserved `play_count` column); (d) roadmap **#8** librosa acoustic taste
+vector (the L-sized one — nearest-centroid over MFCC/chroma features, sound at small n);
+(e) the smaller deferred items below. Rejected-for-now list unchanged (LLM reranker,
+explore/exploit tuning, label mining, duels, auto-tuned weights — gated on ledger evidence).
 
-**▶ THEN = the rec-engine roadmap** (4-lens brainstorm + synthesis, 2026-07-05 — full doc at
-`~/cadence-rec-engine-roadmap.md`, keep it out of the repo). Governing constraint: ~52 ratings, so
-**instrument before adding cleverness**. Headline sequence: (1) offline back-test/calibration
-harness (leave-one-out AUC over the rated set via the pure `score_candidate`; calibrated
-percentiles for the why-panel), (2) audition outcome ledger + per-provenance keep-rate — items 1+2
-are the instruments that judge whether ListenBrainz converts, so they land FIRST; (3) rating
-timestamps + recency decay (fixes a real bug: `taste._gather_rated` uses `id DESC` ingest order as
-a recency proxy), (4) Last.fm graph-affinity scoring term (fills the cold-artist `artist_term=0`
-hole from the existing `lastfm_similar_cache`), (5) batch triage flow, (6) preview play/skip
-telemetry, (7) reason-chip polarity, (8) librosa acoustic taste vector. Explicitly rejected for
-now (gated on ledger evidence / more ratings): LLM reranker, explore/exploit tuning, MusicBrainz
-label mining, pairwise duels, auto-tuned weights.
-
-**R4b — how the scorer works** (`discover.py`, for when you extend it):
-`score = Σ tag_weight(candidate tags) + artist_weight(artist) + harmonic-fit + novelty`, written to
-the **`candidate_score`** column (R1-reserved — no migration). The taste terms are signed, so
-"− disliked" is just the profile's negative weights (no separate term). Read the R4a profile via
-**`taste.load_profile(conn)`**; `discover.build_scoring_context(conn, cfg)` bundles it with the
-dominant tempo bands + library tag-counts into a `ScoringContext`, and `score_candidate(*, tags,
-artist, bpm, ctx)` is the pure, testable core.
+**How the scorer works** (`discover.py`, for when you extend it):
+`score = Σ tag_weight(candidate tags) + artist_weight(artist) + graph_bonus·neighbour-affinity
++ harmonic-fit + novelty`, written to the **`candidate_score`** column (R1-reserved — no
+migration). The taste terms are signed, so "− disliked" is just the profile's negative weights (no
+separate term); chip tokens (#42) live inside `tag_weights`; profile weights carry the
+`feedback_at` half-life decay (#40); the graph term (#41) is currently weight-0. Read the R4a
+profile via **`taste.load_profile(conn)`**; `discover.build_scoring_context(conn, cfg)` bundles it
+with the dominant tempo bands + library tag-counts + neighbor affinity into a `ScoringContext`,
+and `score_candidate(*, tags, artist, bpm, ctx)` is the pure, testable core. **Any change here
+must beat (or hold) the eval.py LOO gate — see NOW/NEXT for the baseline.**
 - *Sequencing:* a candidate has no `bpm`/tags until enriched, so the full score is a **post-
   enrichment worker idle pass** (`discover.score_auditions`, gated on bpm+tags_cleaned+chars_done
   [+lastfm_done when keyed]; `candidate_score IS NULL` is the done-flag). Harmonic-fit reuses R5's
@@ -104,22 +86,34 @@ artist, bpm, ctx)` is the pure, testable core.
 - Audition tab + `/api/tracks?source_kind=audition` default-order by `candidate_score DESC` (NULLs
   last); the API attaches a derived `score_why` line (read-only, never stored, like `library_bytes`).
 
-**Signal volume (checked 2026-06-06):** live DB has **52 rated tracks** (11 👍 / 12 🔥 / 29 👎) over
-242 total — enough for ranking to bite.
+**Signal volume (checked 2026-07-05):** live DB has **270 rated tracks** (68 👍/🔥 / 202 👎) —
+the "52 ratings" figure in the roadmap doc is stale; the rated set grew ~5× during the user's
+test-drive, so scoring changes have real signal to be judged against. 106 rated tracks carry
+free-text notes (a rich, under-mined vein — see chip vocab v2 in Deferred).
 
-**Deploy status:** everything through `PR #36` is merged to `main`; the live service is still on
-pre-batch code — **restart pending**, see the NOW/NEXT block. (Reminder for static-asset changes:
-the §6 `no-cache` middleware forces browser revalidation, so a hard-refresh shouldn't be needed if
-the UI looks stale — check that middleware first.)
+**Deploy status:** merged through `PR #43`; live service runs `#41`-era code — **#42/#43 await the
+next restart**, see NOW/NEXT. (Reminder for static-asset changes: the §6 `no-cache` middleware
+forces browser revalidation, so a hard-refresh shouldn't be needed if the UI looks stale — check
+that middleware first.)
 
 ---
 
 ## Standing contracts & invariants (read before touching the spine)
 
-- **§11 single enqueue path is law.** Every ingest (incl. the unbuilt playlist monitor, and every
+- **§11 single enqueue path is law.** Every ingest (incl. the playlist monitor and every
   discovery source) goes through `enqueue()` / `/enqueue` / `/enqueue_playlist` — never a second
-  DB-insert path. `enqueue(..., source_kind=, discovered_via=)` sets provenance on INSERT only
-  (re-enqueue keeps the original — a manual track re-surfaced by discovery is never demoted).
+  DB-insert path. `enqueue(..., source_kind=, discovered_via=, playlist_id=)` sets provenance on
+  INSERT only (re-enqueue keeps the original — a manual track re-surfaced by discovery is never
+  demoted).
+- **One verdict write path (the enqueue law's mirror, since #43).** Feedback, hard-delete, AND
+  `POST /api/discover/verdict-batch` all route through `app._rate_track`/`app._delete_track_row` —
+  promotion semantics, the `feedback_at` stamp, the pre-NULL `candidate_score` ledger snapshot
+  (`outcomes.record`), and the no-`updated_at`-bump invariant live there ONCE. Never add a parallel
+  verdict path; batch operations bump `ratings_since_profile` once per batch, not per item.
+- **Scoring changes must pass the eval.py LOO gate.** Copy the live DB to /tmp (never write
+  `var/cadence.db`), run the harness, beat-or-hold the baseline AUC (NOW/NEXT has the current
+  number). The gate already rejected one plausible term (graph affinity) that would otherwise have
+  shipped as silent noise — trust it over intuition.
 - **Discovery seeds canonical artist/title; the worker skips the LLM for seeded rows.** A discovery
   candidate is a Last.fm `(artist, title)` we searched YouTube for, so `discover` passes them to
   `enqueue(..., artist=, title=)` and the worker's clean_tags step uses them verbatim (still
@@ -223,10 +217,30 @@ the UI looks stale — check that middleware first.)
 
 ## Deferred — open
 
-- [ ] **Rec-engine roadmap** (2026-07-05 brainstorm, full doc at `~/cadence-rec-engine-roadmap.md`):
-      back-test harness → outcome ledger → rating timestamps/decay → graph-affinity term → batch
-      triage → preview telemetry → reason-chip polarity → acoustic taste vector. Harness + ledger
-      land first (they're the instruments that judge everything else, incl. ListenBrainz keep-rate).
+- [ ] **Rec-engine roadmap, remaining items** (full doc at `~/cadence-rec-engine-roadmap.md`;
+      items 1–5+7 shipped 2026-07-05): **#6 preview play/skip telemetry** (reserved `play_count`
+      column + additive `listen_ms`/`skip_count`; sendBeacon endpoint, no `updated_at` bump; feeds
+      the ledger; separable capped scoring term) and **#8 acoustic taste vector** (L — librosa
+      MFCC/contrast/chroma features + `features_done` flag via the worker idle-tier pattern;
+      nearest-centroid liked/disliked term; must pass the eval gate, esp. on the tag-poor subset).
+- [ ] **Chip vocabulary v2** (design discussion with user in progress, 2026-07-05). Live-data
+      evidence: `wrong_energy` (24×, the top chip) is directionally ambiguous but its LLM-distilled
+      cousins (too_calm/too_chill/sleepy/low_energy/too_soft) say it nearly always means *too
+      mellow* → split into directional chips with matchable tokens (chill/ambient/downtempo).
+      `no_soundtracks` and `indie` chips map straight onto frequent crowd tags (soundtrack 26×,
+      indie 44×) — the highest-value matchable negatives. LLM distillation invents synonyms
+      (not_for_running vs not_good_for_running) → canonicalize in `taste.REASON_CHIPS`. Strongest
+      candidate idea: **tag-targeted feedback** — on rating, offer the track's own tags as ± chips
+      so "wrong genre" becomes a signed weight on the *specific* offending tag (matchable by
+      construction; solves the several-genres-per-track ambiguity). Any change must hold the eval
+      gate; legacy chip names must stay in the polarity map for history.
+- [ ] **Graph-term unlock.** `graph_bonus` shipped 0.0 because the similar cache has liked-seed
+      coverage only (11 lists, 2 disliked artists). Add disliked artists to the similar-cache fetch
+      (same empty-vs-failed rules), re-run the eval gate, raise `graph_bonus` if it clears. One-line
+      config flip once the data supports it.
+- [ ] **Align the LLM taste-profile prompt with `taste.REASON_CHIPS`.** The LLM profile digest sees
+      raw chip names but not the polarity/token expansion; only the deterministic floor (what the
+      eval grades and the fallback) folds them. Low urgency (#42 follow-up).
 - [ ] **`dup_review` dashboard surfacing.** PR #36 flags fuzzy near-dupes in the new `dup_review`
       column but nothing shows them yet — needs a "possible duplicate of #N" chip + a resolve
       (dismiss / confirm-demote) action.
@@ -250,6 +264,35 @@ the UI looks stale — check that middleware first.)
 
 ## Release ledger (newest first — full detail in git / Cadence.md)
 
+- **Roadmap 5+7 — batch triage + chip polarity.** `PR #43` (`audition-batch-triage`) + `PR #42`
+  (`taste-reason-chip-polarity`), suite **308**. #43: verdict logic factored into shared
+  `_rate_track`/`_delete_track_row` (one write path); `POST /api/discover/verdict-batch`
+  (up/fire/down/drop, skip-and-report on in-flight/missing, single `ratings_since_profile` bump);
+  triage list view w/ j/k/space/f/h/x/d/u keys (suppressed in inputs/modals), bulk drop-below-score
+  + kill-this-seed via confirmDialog (exact counts, hard-delete warning). Undo limits: drop is
+  unrecoverable; un-rating a promoted track leaves it in the Library (promotion is terminal). #42:
+  `taste.REASON_CHIPS` polarity map (chip → polarity + matchable tokens; JS-vocab consistency
+  test); chips add `polarity × |rating| × decay × chip_weight` to tag_weights; `[discovery].
+  chip_weight=1.0`; LOO gate PASSED 0.6182→0.6192. Only `too_poppy→pop` matches real crowd tags
+  today; `wrong_energy` (top chip) deliberately tokenless (ambiguous). ⚠️ await restart.
+- **Roadmap 3+4 — rating timestamps/decay + graph affinity.** `PR #40` (`taste-recency-decay`) +
+  `PR #41` (`scoring-graph-affinity`), suite **287**. #40: additive `feedback_at` (stamped on rate,
+  NO `updated_at` bump), `_gather_rated`/eval order by it (fixes id-order-as-recency truncation),
+  half-life decay `[discovery].taste_halflife_days=180` floored at 0.25×; NULL policy = floor (all
+  legacy ratings undated — decay engages as fresh signal accrues; AUC no-regress verified). #41:
+  `build_neighbor_affinity` from `lastfm_similar_cache` (signed, rank-decay 0.85, cap 1.5) +
+  `graph_term` in `score_candidate`/`_prescore` + neighbourhood explain line — **shipped
+  `graph_bonus=0.0`**: LOO gate rejected it (Δ +0.0005 = noise; liked-only cache coverage — see
+  Deferred unlock). Honest negative result; behaviour unchanged at default.
+- **Roadmap 1+2 — back-test harness + outcome ledger.** `PR #39` (`eval-backtest-harness`) +
+  `PR #38` (`audition-outcome-ledger`), suite **268**. #39: `eval.py` LOO AUC + decile/isotonic
+  calibration off the deterministic floor (held-out row excluded from profile/context/affinity);
+  persisted `taste_auc`/`taste_calibration_json` in settings; recomputed at profile rebuild; decile
+  labels in why-panel; established **live baseline 0.6182 @ n=270** (and surfaced that the rated
+  set had grown 5× past the docs' "52"). #38: append-only `audition_outcomes` (verdict + pre-NULL
+  score snapshot + provenance) via new `outcomes.py`; `GET /api/discover/metrics`; "Discovery
+  performance" Settings panel (keep-rate, trend, per-provenance, counts-beside-percentages).
+  Ledger accrues from deploy forward only.
 - **Fuzzy + acoustic dedup.** `PR #36` (`dedup-fuzzy-chromaprint`; built in the 2026-07-05
   parallel-agent batch with #34/#35 — merged same day, combined suite **242**). rapidfuzz
   `WRatio>=92` flag-only tier (new `dup_review` column, no auto-demote) + Chromaprint auto-demote
