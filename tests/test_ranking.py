@@ -123,6 +123,7 @@ def test_affinity_is_rating_weighted_and_rank_decayed():
     # A liked seed (+1) propagates positive affinity to its similar list, decayed by rank.
     aff = discover.build_neighbor_affinity(
         {"noisia": ["Phace", "Mefjus", "Ed Rush"]}, {"noisia": 1.0}, rank_decay=0.5, cap=99,
+        min_disliked_seeds=0,   # exercise the affinity mechanics; the self-gate has its own tests
     )
     assert aff["phace"] == 1.0                    # rank 0: 1.0 * 0.5**0
     assert aff["mefjus"] == 0.5                   # rank 1: 1.0 * 0.5**1
@@ -134,21 +135,42 @@ def test_affinity_is_signed_and_summed_across_seeds():
     # A disliked seed (−1) pushes its neighbours negative; contributions from multiple seeds sum.
     aff = discover.build_neighbor_affinity(
         {"noisia": ["Phace"], "popstar": ["Phace"]},
-        {"noisia": 1.0, "popstar": -0.4}, rank_decay=1.0, cap=99,
+        {"noisia": 1.0, "popstar": -0.4}, rank_decay=1.0, cap=99, min_disliked_seeds=0,
     )
     assert aff["phace"] == round(1.0 - 0.4, 4)    # +1.0 (liked seed) + −0.4 (disliked seed)
 
     neg = discover.build_neighbor_affinity(
-        {"popstar": ["Nobody"]}, {"popstar": -1.0}, rank_decay=1.0, cap=99,
+        {"popstar": ["Nobody"]}, {"popstar": -1.0}, rank_decay=1.0, cap=99, min_disliked_seeds=0,
     )
     assert neg["nobody"] == -1.0                  # purely-disliked neighbourhood is negative
+
+
+def test_graph_self_gate_blocks_until_disliked_coverage():
+    # The PR #41 unlock's guard: with fewer than `min_disliked_seeds` *negatively-weighted* cached
+    # seeds, the whole affinity map is empty (term contributes 0) — a fresh deploy behaves like graph
+    # off and can never fire the rejected liked-only signal.
+    liked_only = {"noisia": ["Phace"], "ed rush": ["Optiv"]}          # both liked seeds, 0 disliked
+    weights = {"noisia": 1.0, "ed rush": 1.0, "popstar": -1.0, "radiopop": -1.0}
+    assert discover.build_neighbor_affinity(liked_only, weights, min_disliked_seeds=2) == {}
+
+    # Once 2 disliked seeds are cached, the gate opens and both sides propagate.
+    covered = dict(liked_only, popstar=["Clone A"], radiopop=["Clone B"])
+    aff = discover.build_neighbor_affinity(covered, weights, rank_decay=1.0, cap=99,
+                                           min_disliked_seeds=2)
+    assert aff["phace"] == 1.0                      # liked side still lifts
+    assert aff["clone a"] == -1.0 and aff["clone b"] == -1.0   # disliked side now pushes down
+
+    # A neutral seed weight (0) does not count toward the disliked coverage — only strictly-negative.
+    neutralish = {"a": ["x"], "b": ["y"]}
+    assert discover.build_neighbor_affinity(neutralish, {"a": 0.0, "b": 1.0}, min_disliked_seeds=1) == {}
 
 
 def test_affinity_is_capped_against_hub_bias():
     # An artist that is "similar to everything" can't dominate: the summed affinity clamps to ±cap.
     cache = {f"seed{i}": ["Megahub"] for i in range(10)}
     weights = {f"seed{i}": 1.0 for i in range(10)}
-    aff = discover.build_neighbor_affinity(cache, weights, rank_decay=1.0, cap=1.5)
+    aff = discover.build_neighbor_affinity(cache, weights, rank_decay=1.0, cap=1.5,
+                                           min_disliked_seeds=0)
     assert aff["megahub"] == 1.5                  # 10 * 1.0 clamped to the cap
 
 
@@ -157,6 +179,7 @@ def test_affinity_neutral_seed_and_absent_artist_contribute_nothing():
     # and a candidate absent from every cached list simply gets no key (→ 0 in the scorer).
     aff = discover.build_neighbor_affinity(
         {"noisia": ["Phace"], "unrated": ["Ghost"]}, {"noisia": 1.0}, cap=99,
+        min_disliked_seeds=0,
     )
     assert "ghost" not in aff                     # 'unrated' seed has weight 0 → no propagation
     assert aff.get("someone else", 0.0) == 0.0    # absent artist → 0
@@ -222,7 +245,8 @@ def test_library_counts_exclude_auditions(db):
 def test_build_scoring_context_reads_similar_cache(db, cfg):
     # build_scoring_context wires the DB similar-cache + profile artist_weights into neighbor_affinity.
     import dataclasses as _dc
-    cfg = _dc.replace(cfg, discovery=_dc.replace(cfg.discovery, graph_bonus=1.5))
+    cfg = _dc.replace(cfg, discovery=_dc.replace(
+        cfg.discovery, graph_bonus=1.5, graph_min_disliked_seeds=0))  # wiring test, gate off
     _set_profile(db, artist_weights={"noisia": 1.0})
     db.conn().execute(
         "INSERT INTO lastfm_similar_cache (artist, similar, fetched_at) VALUES (?, ?, ?)",
@@ -233,6 +257,24 @@ def test_build_scoring_context_reads_similar_cache(db, cfg):
     assert ctx.graph_bonus == 1.5
     assert ctx.neighbor_affinity.get("phace", 0.0) > 0.0        # liked seed's neighbour lifted
     assert ctx.neighbor_affinity.get("phace") > ctx.neighbor_affinity.get("mefjus")  # rank decay
+
+
+def test_build_scoring_context_self_gate_from_config(db, cfg):
+    # The config knob threads through to the self-gate: a liked-only cache (0 disliked seeds) yields
+    # an empty affinity map under the shipped threshold, so the term is inert on a fresh deploy.
+    import dataclasses as _dc
+    _set_profile(db, artist_weights={"noisia": 1.0, "popstar": -1.0})
+    for art, sims in [("noisia", ["Phace"]), ("popstar", ["Clone A"])]:
+        db.conn().execute(
+            "INSERT INTO lastfm_similar_cache (artist, similar, fetched_at) VALUES (?, ?, ?)",
+            (art, json.dumps(sims), "2026-01-01T00:00:00+00:00"),
+        )
+    db.conn().commit()
+    gated = _dc.replace(cfg, discovery=_dc.replace(cfg.discovery, graph_bonus=1.5, graph_min_disliked_seeds=5))
+    assert discover.build_scoring_context(db.conn(), gated).neighbor_affinity == {}   # 1 disliked < 5
+    opened = _dc.replace(cfg, discovery=_dc.replace(cfg.discovery, graph_bonus=1.5, graph_min_disliked_seeds=1))
+    aff = discover.build_scoring_context(db.conn(), opened).neighbor_affinity
+    assert aff.get("phace", 0.0) > 0.0 and aff.get("clone a", 0.0) < 0.0   # both sides once gate opens
 
 
 # ---- the worker idle-pass scorer -------------------------------------------
@@ -389,6 +431,26 @@ def test_worker_scoring_off_when_discovery_disabled(db, cfg):
     worker = Worker(db, cfg)            # discovery disabled by default
     assert worker._maybe_score_auditions() is False
     assert _score_of(db, "aud00000000") is None
+
+
+def test_worker_disliked_seed_fetch_gated(db, cfg, monkeypatch):
+    # The idle tier only runs the disliked-seed fetch when discovery is on AND Last.fm is reachable.
+    from cadence import discover as _disc
+    from cadence.worker import Worker
+    calls = []
+    monkeypatch.setattr(_disc, "fetch_disliked_similar", lambda db, cfg: calls.append(1) or 3)
+
+    off = Worker(db, cfg)              # discovery disabled by default → skip
+    assert off._maybe_fetch_disliked_similar() is False and not calls
+
+    disc_on_keyless = dataclasses.replace(cfg, discovery=dataclasses.replace(cfg.discovery, enabled=True))
+    keyless = Worker(db, disc_on_keyless)    # lastfm inactive (no key) → skip
+    assert keyless._maybe_fetch_disliked_similar() is False and not calls
+
+    active = dataclasses.replace(disc_on_keyless,
+                                 lastfm=dataclasses.replace(cfg.lastfm, api_key="k", enabled=True))
+    on = Worker(db, active)
+    assert on._maybe_fetch_disliked_similar() is True and calls == [1]   # fired, returned >0
 
 
 # ---- helpers shared with the discover suite's patterns ----------------------

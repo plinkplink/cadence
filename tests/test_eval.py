@@ -94,7 +94,8 @@ def test_loo_excludes_held_out_row_from_graph_affinity(cfg):
     # scores it. Noisia (a cache seed) is rated once; its neighbour "Neighbour X" is a second track.
     # Holding out Noisia leaves an "others" set with no Noisia weight, so its similar list propagates
     # *nothing* to Neighbour X — the held row can't seed its own neighbourhood.
-    cfg = dataclasses.replace(cfg, discovery=dataclasses.replace(cfg.discovery, graph_bonus=1.0))
+    cfg = dataclasses.replace(cfg, discovery=dataclasses.replace(
+        cfg.discovery, graph_bonus=1.0, graph_min_disliked_seeds=0))  # test the leakage guard, not the self-gate
     cache = {"noisia": ["Neighbour X"]}
     others_without_noisia = [_row(1, artist="Neighbour X", subgenre="dnb")]
     ctx_held = backtest._loo_context(others_without_noisia, cfg, cache)
@@ -104,6 +105,21 @@ def test_loo_excludes_held_out_row_from_graph_affinity(cfg):
     others_with_noisia = others_without_noisia + [_row(2, artist="Noisia", subgenre="dnb")]
     ctx_seen = backtest._loo_context(others_with_noisia, cfg, cache)
     assert ctx_seen.neighbor_affinity.get("neighbour x", 0.0) > 0.0
+
+
+def test_loo_negative_seed_respects_leakage_guard(cfg):
+    # The graph-affinity unlock's negative side obeys the same leakage guard: a held-out 👎 whose
+    # artist no OTHER row downvotes carries no negative weight in the `others` profile, so its cached
+    # similar list neither pushes candidates down nor counts toward the disliked-seed self-gate.
+    cfg = dataclasses.replace(cfg, discovery=dataclasses.replace(
+        cfg.discovery, graph_bonus=1.0, graph_min_disliked_seeds=0))
+    cache = {"popstar": ["Clone A"]}
+    # "others" with Popstar absent → Popstar has weight 0 → its neighbour gets nothing (no leak).
+    others_without = [_row(1, artist="Clone A", subgenre="dnb")]
+    assert backtest._loo_context(others_without, cfg, cache).neighbor_affinity.get("clone a", 0.0) == 0.0
+    # With Popstar downvoted in "others", its similar list legitimately pushes the neighbour negative.
+    others_with = others_without + [_row(-1, artist="Popstar", subgenre="pop")]
+    assert backtest._loo_context(others_with, cfg, cache).neighbor_affinity.get("clone a", 0.0) < 0.0
 
 
 def test_loo_excludes_held_out_row_own_chips(cfg):

@@ -61,6 +61,9 @@ low_water_mark = 12         # refill threshold (unrated audition count)
 refill_batch   = 15         # max candidates enqueued per refill run, across all sources (bounds churn)
 ytsearch_count = 3          # yt-dlp ytsearchN fan when resolving a candidate "artist title" to a video
 cache_ttl_days = 7          # how long to cache a seed's similar-artist list before re-querying Last.fm
+disliked_seed_batch = 5     # 👎-artist similar-lists fetched per idle cycle to seed the graph term's
+                            # negative side (same TTL/empty-vs-failed rules; cache-only, never auditioned;
+                            # 0 disables). Drips coverage in so the graph self-gate can eventually open.
 cooldown_sec   = 1800       # min seconds between worker auto-refills (backstop against dry-run churn)
 blocklist      = []         # artist names to never audition, e.g. ["Taylor Swift"] (the mainstream guard)
 tag_seeding    = true       # enable the tag source (top tracks of your most-liked sub-genre tags)
@@ -70,11 +73,16 @@ tag_blocklist  = []         # tags to never browse, e.g. ["pop", "mainstream"] (
 #   Σ tag_weight + artist_weight + graph_bonus·neighbour-affinity + harmonic_bonus·fit + novelty_bonus·novelty.
 # graph_bonus scores a candidate ARTIST by its Last.fm similar-graph proximity to your liked/disliked
 # artists (the cold-start fill for the many auditions whose artist you haven't rated). DEFAULT OFF (0):
-# the LOO back-test (eval.py) showed it does NOT beat baseline on the current ratings — the similar
-# cache only holds LIKED seeds' neighbourhoods, and the downvoted auditions were themselves drawn from
-# those neighbourhoods, so "near a liked artist" doesn't yet separate keeps from rejects. Re-back-test
-# and raise this once disliked artists gain similar-cache coverage (see the PR notes / PASSDOWN).
+# the LOO back-test (eval.py) STILL does not beat baseline even after the disliked-seed cache gap was
+# closed (disliked coverage 2→137 seeds, rated-artist coverage 66%→92%). With both sides covered the
+# negative neighbourhoods overlap the positive ones too much at this data volume — a liked artist's
+# neighbourhood carries *more* disliked-neighbour signal than a disliked one's (pos mean affinity
+# −0.098 vs neg −0.091), so any real weight lowers AUC (0.6192 → 0.6135 @ 1.0, monotone worse). Left
+# off; the self-gate below still guards against the earlier liked-only regime if you experiment.
 graph_bonus    = 0.0        # weight of the Last.fm graph-affinity term (back-tested OFF; 0 disables)
+graph_min_disliked_seeds = 10  # self-gate: the graph term stays 0 until at least this many 👎 artists
+                            # have similar-cache coverage, so a fresh deploy can never fire the rejected
+                            # liked-only signal even if graph_bonus is raised before coverage exists.
 taste_halflife_days = 180   # recency half-life (days) for a rating's weight in the taste profile: a
                             # rating this many days old counts half as much as a fresh one, so the
                             # profile tracks taste drift. Floored at 0.25× (a hard-won 👎 never fully
