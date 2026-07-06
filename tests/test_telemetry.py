@@ -202,8 +202,9 @@ def test_score_auditions_applies_implicit_when_enabled(cfg, db):
     def _mk(yid, plays, skips):
         conn.execute(
             "INSERT INTO tracks (youtube_id, source_url, raw_title, status, source_kind, "
-            "tags_cleaned, chars_done, bpm, play_count, skip_count, created_at, updated_at) "
-            "VALUES (?, ?, 'raw', 'ready', 'audition', 1, 1, 150, ?, ?, ?, ?)",
+            "tags_cleaned, chars_done, features_done, bpm, play_count, skip_count, "
+            "created_at, updated_at) "
+            "VALUES (?, ?, 'raw', 'ready', 'audition', 1, 1, 1, 150, ?, ?, ?, ?)",
             (yid, f"https://y/{yid}", plays, skips, "2026-01-01T00:00:00+00:00",
              "2026-01-01T00:00:00+00:00"),
         )
