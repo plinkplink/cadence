@@ -78,6 +78,16 @@ CREATE TABLE IF NOT EXISTS tracks (
     -- rating time (feedback never bumps it, or a device re-bake would fire), and `id` is only ingest
     -- order. The feedback endpoint stamps it WITHOUT bumping `updated_at`.
     feedback_at       TEXT,
+    -- Roadmap #6 implicit preview telemetry (additive). The in-dashboard preview player used to throw
+    -- its behaviour away; these record it, so an early skip is a (noisy) negative and a full listen a
+    -- positive the user never had to click a thumb for. `play_count` is the R1-reserved column in the
+    -- §6 block above — a played-through / long-dwell preview increments it; `skip_count` counts early
+    -- skips; `listen_ms` is the cumulative milliseconds actually listened across all preview opens (its
+    -- /(play_count+skip_count) mean is the "skipped 3× at 0:12" dwell the why-panel shows). Written
+    -- ONLY by the `POST /api/tracks/{id}/play` beacon, which must NOT bump `updated_at` (a play bakes
+    -- no audio). Both nullable — NULL is "no preview signal yet", kept distinct from 0.
+    skip_count        INTEGER,
+    listen_ms         INTEGER,
     FOREIGN KEY (playlist_id) REFERENCES playlists(id)
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_status ON tracks(status);
@@ -202,6 +212,11 @@ class Database:
         # Roadmap #3 rating recency (see SCHEMA above). Nullable — existing ratings backfill to NULL
         # (undated), which the taste decay treats as oldest (floor weight, never zero).
         "feedback_at": "TEXT",
+        # Roadmap #6 implicit preview telemetry (see SCHEMA above). Both nullable — an existing row
+        # backfills to NULL ("no preview signal yet"); the `play` beacon COALESCEs NULL→0 on write.
+        # `play_count` is not here — it was reserved in the R1 block and is already migrated.
+        "skip_count": "INTEGER",
+        "listen_ms": "INTEGER",
     }
 
     @classmethod

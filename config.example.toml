@@ -93,6 +93,21 @@ chip_weight    = 1.0        # roadmap #7: fold the reason chips (too_poppy / too
                             # implies (e.g. too_poppy → down-weight the `pop` tag), riding the rating
                             # magnitude not its sign, so a 👍 "too repetitive" still down-weights
                             # `repetitive`. Back-tested; 0 disables the chip term entirely.
+# Roadmap #6 implicit preview telemetry. The Audition inline preview player fires a fire-and-forget
+# `POST /api/tracks/{id}/play` beacon past a dwell threshold or on an early skip; the play/skip counts
+# feed the "Discovery performance" panel (play-through rate per source) and, optionally, the ranking.
+implicit_bonus = 0.0        # weight of the play/skip term in the audition score. DEFAULT OFF (0). A
+                            # single user's preview behaviour is NOISY — a tab-away or a wrong-YouTube-
+                            # resolve both look like a skip, and it can't average out the way many
+                            # listeners would — so it's opt-in and, when on, kept SMALL (try ~0.1): the
+                            # term is a signed net-preference in (-1, 1), so this weight is its hard cap,
+                            # ensuring an implicit nudge can never overpower an explicit 🔥/👎. It lives
+                            # OUTSIDE the taste-profile weights (a separable term), so raising it never
+                            # rewrites what a rating taught. Scores refresh on the next profile rebuild.
+implicit_dwell_sec = 20.0   # play-through threshold: a preview heard for at least this many seconds
+                            # (or to its natural end / ≥90% of the track) counts as a played-through
+                            # positive; anything shorter is an early-skip negative. Also the split the
+                            # metrics panel's play-through rate is computed on.
 
 [monitor]
 # Phase 4 playlist monitoring (your OWN playlists only). When enabled, the worker periodically
