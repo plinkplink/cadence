@@ -150,7 +150,7 @@ $$('#tabs button').forEach((btn) => btn.addEventListener('click', () => {
   $$('#tabs button').forEach((b) => b.classList.toggle('active', b === btn));
   const tab = btn.dataset.tab;
   $$('.tab').forEach((s) => s.classList.toggle('active', s.id === `tab-${tab}`));
-  if (tab !== 'audition') stopTriageAudio();   // don't leave the triage preview playing off-tab
+  if (tab !== 'audition') { beaconPreview(); stopTriageAudio(); }   // flush + don't leave a preview playing off-tab
   if (tab === 'library') loadLibrary();
   if (tab === 'audition') loadAuditions();
   if (tab === 'playlist') { if (!bandPresets.length) loadPresets(); loadSaved(); }
@@ -428,11 +428,28 @@ function renderWhyPanel(t) {
   const reason = t.score_why ? `<div class="why-reason">${esc(t.score_why)}</div>` : '';
   // Roadmap #1: the calibrated decile label ("≈ top-decile match"), keeping the raw score alongside.
   const label = t.score_label ? `<span class="why-pct muted">${esc(t.score_label)}</span>` : '';
+  const preview = previewSignalLine(t);   // roadmap #6: "▶ played 2× · skipped 3× (~0:12)"
   panel.innerHTML =
     `<div class="why-head">Why this audition` +
     `<span class="why-score ${cls}">★ ${s.toFixed(2)}</span>${label}</div>` +
-    `<div class="why-prov muted">discovered ${prov}</div>` + reason;
+    `<div class="why-prov muted">discovered ${prov}</div>` + reason + preview;
   panel.classList.remove('hidden');
+}
+
+// Roadmap #6: the implicit preview signal as one human line, e.g. "▶ played through 2× · skipped 3×
+// (~0:12)". `listen_ms` is cumulative dwell across all opens, so its mean over the event count is the
+// "at 0:12" the roadmap asks for. Empty (renders nothing) until a preview has been beaconed.
+function previewSignalLine(t) {
+  const plays = t.play_count || 0;
+  const skips = t.skip_count || 0;
+  const events = plays + skips;
+  if (!events) return '';
+  const parts = [];
+  if (plays) parts.push(`played through ${plays}×`);
+  if (skips) parts.push(`skipped ${skips}×`);
+  const meanMs = t.listen_ms ? t.listen_ms / events : 0;
+  const dwell = meanMs ? ` (~${fmtDur(meanMs / 1000)})` : '';
+  return `<div class="why-preview muted">▶ ${parts.join(' · ')}${dwell}</div>`;
 }
 
 let editFb = { feedback: null, reason_tags: [] };
@@ -584,6 +601,63 @@ function updateAuditionCountLabel() {
   $('#aud-count').textContent = audTracks.length ? `${audTracks.length} waiting` : '';
 }
 
+// --- implicit preview telemetry (roadmap #6) --------------------------------
+// The audition preview player is otherwise a data black hole: a full listen is a positive the user
+// never clicked a thumb for, and an early skip a (noisy) negative. We track ONE active preview
+// session and fire a fire-and-forget `navigator.sendBeacon` when it ends (natural end, switching
+// tracks, or leaving the tab), reporting the deepest point reached — never per pause (the user may
+// resume), so there is exactly one beacon per session and double-fires are suppressed by `sent`.
+const PREVIEW_MIN_MS = 2000;   // ignore sub-2s accidental taps — not signal, either way
+let activePreview = null;      // { id, maxMs, durMs, ended, sent }
+
+function beaconPreview() {
+  const p = activePreview;
+  activePreview = null;
+  if (!p || p.sent || p.maxMs < PREVIEW_MIN_MS) return;
+  p.sent = true;
+  const body = JSON.stringify({
+    position_ms: Math.round(p.maxMs),
+    duration_ms: p.durMs && isFinite(p.durMs) ? Math.round(p.durMs) : null,
+    ended: !!p.ended,
+  });
+  try {
+    // sendBeacon so the report survives a tab close / navigation; best-effort (response ignored).
+    navigator.sendBeacon(`/api/tracks/${p.id}/play`, new Blob([body], { type: 'application/json' }));
+  } catch (e) { /* telemetry is best-effort — never let it break playback */ }
+}
+
+// Start tracking a preview session; if a different track was active, flush its beacon first.
+function previewPlay(id, el) {
+  id = Number(id);
+  if (!id) return;
+  if (activePreview && activePreview.id !== id) beaconPreview();
+  if (!activePreview || activePreview.id !== id) {
+    activePreview = { id, maxMs: (el.currentTime || 0) * 1000, durMs: el.duration * 1000, ended: false, sent: false };
+  }
+}
+
+function previewProgress(id, el) {
+  if (!activePreview || activePreview.id !== Number(id)) return;
+  activePreview.maxMs = Math.max(activePreview.maxMs, (el.currentTime || 0) * 1000);
+  if (isFinite(el.duration)) activePreview.durMs = el.duration * 1000;
+}
+
+// Wire an audition <audio> element into the telemetry above. `getId` is a thunk so a shared element
+// (the triage player) can report whichever track is currently loaded into it.
+function attachPreviewTelemetry(el, getId) {
+  el.addEventListener('play', () => previewPlay(getId(), el));
+  el.addEventListener('timeupdate', () => previewProgress(getId(), el));
+  el.addEventListener('ended', () => {
+    previewProgress(getId(), el);
+    if (activePreview && activePreview.id === Number(getId())) { activePreview.ended = true; beaconPreview(); }
+  });
+}
+
+// Safety nets: flush the pending beacon when the page is hidden/closed (a tab-away is exactly the
+// ambiguous "skip" the term is deliberately conservative about, but we still want the data point).
+window.addEventListener('pagehide', beaconPreview);
+document.addEventListener('visibilitychange', () => { if (document.hidden) beaconPreview(); });
+
 // "lastfm:similar:Noisia" -> "via Noisia · Last.fm"; "lastfm:tag:neurofunk" -> "via #neurofunk · Last.fm"
 function provenance(via) {
   if (!via) return '';
@@ -633,7 +707,10 @@ function renderAuditionCards() {
     e.stopPropagation();
     auditionFeedback(b.closest('.fb').dataset.id, Number(b.dataset.fb));
   }));
-  $$('#aud-grid .aud-audio').forEach((a) => a.addEventListener('click', (e) => e.stopPropagation()));
+  $$('#aud-grid .aud-audio').forEach((a) => {
+    a.addEventListener('click', (e) => e.stopPropagation());
+    attachPreviewTelemetry(a, () => a.closest('.aud-card').dataset.id);   // roadmap #6 play/skip beacon
+  });
   $$('#aud-grid .aud-card').forEach((card) => card.addEventListener('click', () => openEdit(card.dataset.id)));
 }
 
@@ -731,6 +808,7 @@ function moveTriage(delta) {
 }
 
 function stopTriageAudio() {
+  beaconPreview();   // roadmap #6: flush the play/skip beacon before tearing the preview down
   const a = $('#triage-audio');
   a.pause(); a.removeAttribute('src'); a.load();
   triagePlayingId = null;
@@ -862,6 +940,7 @@ $('#aud-drop-below').addEventListener('click', dropBelowScore);
 $('#aud-kill-seed').addEventListener('click', killSeed);
 ['play', 'pause', 'ended'].forEach((ev) =>
   $('#triage-audio').addEventListener(ev, () => { if (auditionView === 'triage') highlightTriage(); }));
+attachPreviewTelemetry($('#triage-audio'), () => triagePlayingId);   // roadmap #6 play/skip beacon
 
 // Keyboard shortcuts — active only in triage mode on the Audition tab, and SUPPRESSED whenever a
 // text field / select / contenteditable has focus or any modal is open (so typing a note or a
@@ -1057,11 +1136,33 @@ function pct(rate) {
 // Below this many verdicts the numbers are anecdote, not signal — render a caveat.
 const DISCO_SMALL_N = 12;
 
+// Roadmap #6: the implicit play-through-rate block, overall + per provenance source, next to the
+// explicit keep-rate. Empty (renders nothing) until a preview has been beaconed.
+function renderPreviewMetrics(p) {
+  if (!p || !p.tracks_with_signal) return '';
+  const rows = p.by_source.map((s) => `
+    <tr>
+      <td class="mono">${esc(s.source)}</td>
+      <td class="num">${pct(s.play_through_rate)}</td>
+      <td class="num muted">${s.plays}/${s.plays + s.skips}</td>
+    </tr>`).join('') || '<tr><td colspan="3" class="muted">—</td></tr>';
+  return `
+    <h4 class="disco-sub">Preview play-through (implicit)</h4>
+    <p class="muted">Play-through rate — ${pct(p.play_through_rate)}
+      (${p.total_plays} played / ${p.total_plays + p.total_skips} previews, ${p.tracks_with_signal} track(s)).
+      Noisy by nature — a tab-away or a bad YouTube match also reads as a skip.</p>
+    <table class="disco-sources">
+      <thead><tr><th>Source</th><th class="num">Play-through</th><th class="num">n</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+}
+
 function renderMetrics(d) {
+  const preview = renderPreviewMetrics(d.preview);
   if (!d.total) {
     const since = d.collecting_since ? ` since ${fmtWhen(d.collecting_since)}` : '';
     return `<p class="muted">No audition verdicts recorded yet — collecting${since || ' from your next 👍/👎/delete on an audition'}. ` +
-      `Past verdicts couldn't be backfilled (promotions cleared their scores, deletions removed the rows), so this starts empty.</p>`;
+      `Past verdicts couldn't be backfilled (promotions cleared their scores, deletions removed the rows), so this starts empty.</p>` + preview;
   }
   const caveat = d.total < DISCO_SMALL_N
     ? `<p class="disco-caveat">⚠ only ${d.total} verdict(s) so far — treat these as directional, not statistical.</p>`
@@ -1095,6 +1196,7 @@ function renderMetrics(d) {
       <tbody>${rows}</tbody>
     </table>
     ${scoreLine}${terciles}
+    ${preview}
     <p class="muted disco-since">Collecting since ${fmtWhen(d.collecting_since)}.</p>`;
 }
 

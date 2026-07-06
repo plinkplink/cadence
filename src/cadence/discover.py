@@ -50,7 +50,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Iterator
 
-from . import lastfm, listenbrainz, pipeline, taste
+from . import lastfm, listenbrainz, pipeline, taste, telemetry
 from .config import Config
 from .db import Database
 from .enqueue import enqueue
@@ -459,6 +459,10 @@ class ScoringContext:
     novelty_bonus: float = 0.5
     graph_bonus: float = 0.0
     acoustic_bonus: float = 0.0
+    # Roadmap #6: weight on the separable, capped implicit play/skip term (0 = OFF). Kept on the
+    # context beside the other bonuses; the per-candidate play/skip counts are passed to
+    # `score_candidate` directly (they live on the row, not in the shared context).
+    implicit_bonus: float = 0.0
 
 
 def build_scoring_context(conn, cfg: Config) -> ScoringContext:
@@ -478,6 +482,7 @@ def build_scoring_context(conn, cfg: Config) -> ScoringContext:
         novelty_bonus=cfg.discovery.novelty_bonus,
         graph_bonus=cfg.discovery.graph_bonus,
         acoustic_bonus=cfg.discovery.acoustic_bonus,
+        implicit_bonus=cfg.discovery.implicit_bonus,
     )
 
 
@@ -748,11 +753,13 @@ def _unique_norm(tags) -> list[str]:
     return out
 
 
-def score_candidate(*, tags, artist, bpm, ctx: ScoringContext, features=None) -> float:
+def score_candidate(
+    *, tags, artist, bpm, ctx: ScoringContext, features=None, play_count=0, skip_count=0
+) -> float:
     """The R4b ranking score for one candidate — pure, so it's deterministically testable.
 
         score = Σ tag_weight(tags) + artist_weight(artist) + graph-affinity + acoustic
-                + harmonic-fit + novelty
+                + harmonic-fit + novelty + implicit(play/skip)
 
     The tag/artist terms are signed (disliked tokens subtract — that's the "− disliked" term); the
     graph term is the signed Last.fm neighbour affinity of the *artist* (roadmap #4 — the cold-start
@@ -761,7 +768,14 @@ def score_candidate(*, tags, artist, bpm, ctx: ScoringContext, features=None) ->
     #8 — the content fill for candidates whose crowd metadata is empty) scaled by `acoustic_bonus`;
     harmonic-fit and novelty are non-negative bonuses scaled by their configured weights. A missing
     `bpm` (a not-yet-enriched candidate) zeroes the harmonic term; a missing `features` (or no
-    acoustic model / bonus 0) zeroes the acoustic term."""
+    acoustic model / bonus 0) zeroes the acoustic term.
+
+    `implicit` (roadmap #6) is the signed play/skip preference of THIS track's own preview behaviour
+    (`telemetry.implicit_term`, in (-1, 1)), scaled by `implicit_bonus` — a **separable** term (it
+    reads the row's counters, never the taste-profile weights) that is **capped** at `implicit_bonus`
+    by construction and defaults OFF (bonus 0). It contributes 0 for a candidate with no preview
+    signal, so callers that don't pass counts (the pre-download `_prescore`, the LOO harness) are
+    unaffected."""
     keys = _unique_norm(tags)
     tag_term = sum(ctx.tag_weights.get(k, 0.0) for k in keys)
     artist_term = ctx.artist_weights.get(_norm(artist), 0.0)
@@ -769,7 +783,8 @@ def score_candidate(*, tags, artist, bpm, ctx: ScoringContext, features=None) ->
     acoustic = (ctx.acoustic.signed_term(features) if ctx.acoustic else 0.0) * ctx.acoustic_bonus
     harmonic = _harmonic_fit(bpm, ctx.bands) * ctx.harmonic_bonus
     novelty = _novelty(keys, ctx) * ctx.novelty_bonus
-    return round(tag_term + artist_term + graph + acoustic + harmonic + novelty, 4)
+    implicit = telemetry.implicit_term(play_count, skip_count) * ctx.implicit_bonus
+    return round(tag_term + artist_term + graph + acoustic + harmonic + novelty + implicit, 4)
 
 
 def _prescore(artist: str, via: str, ctx: ScoringContext) -> float:
@@ -925,16 +940,22 @@ def score_auditions(db: Database, cfg: Config) -> int:
     if cfg.lastfm.active:
         pending.append("lastfm_done = 1")
     rows = conn.execute(
-        "SELECT id, artist, bpm, lastfm_tags, subgenre, genre, mood, audio_features FROM tracks "
-        "WHERE " + " AND ".join(pending)
+        "SELECT id, artist, bpm, lastfm_tags, subgenre, genre, mood, audio_features, "
+        "play_count, skip_count FROM tracks WHERE " + " AND ".join(pending)
     ).fetchall()
     if not rows:
         return 0
     ctx = build_scoring_context(conn, cfg)
     for row in rows:
+        # Roadmap #6: fold in this row's own preview play/skip behaviour (the implicit term is 0 when
+        # `implicit_bonus` is 0 — the default — so this is a no-op until opted in). Because scoring is
+        # gated on `candidate_score IS NULL`, a row already scored won't pick up preview signal that
+        # accrues *after* it was scored until the next profile rebuild nulls scores and forces a
+        # rescore — acceptable for a deliberately gentle nudge.
         score = score_candidate(
             tags=_candidate_tags(row), artist=row["artist"], bpm=row["bpm"], ctx=ctx,
             features=_decode(row["audio_features"]),
+            play_count=row["play_count"], skip_count=row["skip_count"],
         )
         conn.execute("UPDATE tracks SET candidate_score = ? WHERE id = ?", (score, row["id"]))
     conn.commit()

@@ -19,7 +19,10 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import art, dedup, discover, eval, librarian, monitor, outcomes, pipeline, playlist, sync, taste
+from . import (
+    art, dedup, discover, eval, librarian, monitor, outcomes, pipeline, playlist, sync, taste,
+    telemetry,
+)
 from .config import Config, load_config
 from .db import Database, get_setting, set_setting
 from .enqueue import enqueue
@@ -52,6 +55,9 @@ _TRACK_COLUMNS = (
     "discovered_via", "preview_start_sec",
     # R4b: the taste-ranking score the audition tab sorts by.
     "candidate_score",
+    # Roadmap #6 implicit preview telemetry (read-only surfacing; the `play` beacon writes them). The
+    # why-panel derives "skipped 3× at 0:12" from these.
+    "play_count", "skip_count", "listen_ms",
 )
 # Columns stored as JSON arrays — parsed back to lists in the response so the UI never re-decodes.
 _JSON_ARRAY_COLUMNS = ("reason_tags", "lastfm_tags")
@@ -312,6 +318,16 @@ class VerdictBatchRequest(BaseModel):
     verdicts: list[VerdictItem]
 
 
+# Roadmap #6 implicit preview telemetry: the fire-and-forget beacon the audition inline player sends
+# when a preview session ends. `position_ms` is how far it got (the max reached), `duration_ms` the
+# track length the client saw (may be null before metadata loads), `ended` whether it hit the natural
+# end. The server classifies play-through vs early skip (see `telemetry.record_play`).
+class PlayBeaconRequest(BaseModel):
+    position_ms: int = 0
+    duration_ms: int | None = None
+    ended: bool = False
+
+
 # up/fire/down → the feedback rating; `drop` is handled separately (it's a delete, not a rating).
 _BATCH_RATING = {"up": 1, "fire": 2, "down": -1}
 
@@ -540,6 +556,28 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         conn.commit()
         return result
 
+    @app.post("/api/tracks/{track_id}/play")
+    def play_beacon_endpoint(track_id: int, req: PlayBeaconRequest):
+        """Record one implicit preview play/skip event (Roadmap #6 — the sendBeacon target).
+
+        Fire-and-forget: the audition inline player `navigator.sendBeacon`s here when a preview
+        session ends (natural end, switching tracks, or leaving the tab), so the browser never
+        blocks on the response. `telemetry.record_play` classifies play-through vs early skip against
+        `[discovery].implicit_dwell_sec` and folds the counts into the reserved `play_count` +
+        additive `skip_count`/`listen_ms`. It writes ONLY those columns — never `updated_at`: a play
+        bakes no audio, so it must not trigger a device re-bake (the standing feedback invariant).
+        A beacon that races a delete (missing row) is a harmless 404 the beacon ignores."""
+        conn = db.conn()
+        rec = telemetry.record_play(
+            conn, track_id=track_id,
+            position_ms=req.position_ms, duration_ms=req.duration_ms, ended=req.ended,
+            dwell_ms=int(cfg.discovery.implicit_dwell_sec * 1000),
+        )
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"no track with id {track_id}")
+        conn.commit()
+        return rec
+
     @app.post("/api/discover/refill")
     def discover_refill():
         """Pull a fresh batch of audition candidates from the discovery generator (R3).
@@ -637,8 +675,15 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         starts empty (past verdicts are unrecoverable — promotions nulled their scores, deletions
         removed their rows), so `collecting_since` is None until the first verdict lands; the panel
         renders "collecting since <date>" from it. Counts ride alongside every rate so the dashboard
-        can caveat small-n."""
-        return outcomes.metrics(db.conn())
+        can caveat small-n.
+
+        Roadmap #6 augments this with a `preview` block — play-through rate over auditions, overall
+        and per provenance source — so implicit exploration behaviour (played through vs skipped in
+        two seconds) sits beside the explicit keep-rate for the same sources."""
+        conn = db.conn()
+        m = outcomes.metrics(conn)
+        m["preview"] = telemetry.play_metrics(conn)
+        return m
 
     @app.post("/api/tracks/{track_id}/tags")
     def set_tags_endpoint(track_id: int, req: TagsRequest):

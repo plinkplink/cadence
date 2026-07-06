@@ -87,6 +87,16 @@ CREATE TABLE IF NOT EXISTS tracks (
     -- sweep and the term simply stays 0 for a track until its vector exists.
     audio_features    TEXT,
     features_done     INTEGER NOT NULL DEFAULT 0,
+    -- Roadmap #6 implicit preview telemetry (additive). The in-dashboard preview player used to throw
+    -- its behaviour away; these record it, so an early skip is a (noisy) negative and a full listen a
+    -- positive the user never had to click a thumb for. `play_count` is the R1-reserved column in the
+    -- §6 block above — a played-through / long-dwell preview increments it; `skip_count` counts early
+    -- skips; `listen_ms` is the cumulative milliseconds actually listened across all preview opens (its
+    -- /(play_count+skip_count) mean is the "skipped 3× at 0:12" dwell the why-panel shows). Written
+    -- ONLY by the `POST /api/tracks/{id}/play` beacon, which must NOT bump `updated_at` (a play bakes
+    -- no audio). Both nullable — NULL is "no preview signal yet", kept distinct from 0.
+    skip_count        INTEGER,
+    listen_ms         INTEGER,
     FOREIGN KEY (playlist_id) REFERENCES playlists(id)
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_status ON tracks(status);
@@ -215,6 +225,11 @@ class Database:
         # backfill their vector on the worker's next idle sweep; the term is inert until then.
         "audio_features": "TEXT",
         "features_done": "INTEGER NOT NULL DEFAULT 0",
+        # Roadmap #6 implicit preview telemetry (see SCHEMA above). Both nullable — an existing row
+        # backfills to NULL ("no preview signal yet"); the `play` beacon COALESCEs NULL→0 on write.
+        # `play_count` is not here — it was reserved in the R1 block and is already migrated.
+        "skip_count": "INTEGER",
+        "listen_ms": "INTEGER",
     }
 
     @classmethod
