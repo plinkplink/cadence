@@ -7,29 +7,40 @@ the standing contracts/gotchas that still bite, and open deferred work. Compress
 
 ---
 
-## NOW / NEXT — roadmap 1–5+7 SHIPPED (PRs #38–#43); next = #6/#8, graph unlock, chip vocab v2
+## NOW / NEXT — roadmap 1–5+7 SHIPPED (PRs #38–#46); graph verdict in, chip vocab v2 in; next = #6/#8
 
 **2026-07-05 was a three-wave build day, all parallel agents in worktrees, one branch+PR each,
 merged same-day** (details in the Release ledger): the **backlog batch** (#34 ListenBrainz / #35
 playlist monitoring / #36 fuzzy+acoustic dedup + deno install), then **rec-engine roadmap items
 1–4** (#39 back-test harness / #38 outcome ledger / #40 rating timestamps+decay / #41
-graph-affinity term), then **items 5+7** (#43 batch triage / #42 reason-chip polarity). `main`
-`eb27590`, suite **308 pass / 5 smoke deselected**. Cross-PR conflicts were rare and trivially
-additive (an import line, config blocks, an eval.py docstring).
+graph-affinity term), then **items 5+7** (#43 batch triage / #42 reason-chip polarity). Cross-PR
+conflicts were rare and trivially additive (an import line, config blocks, an eval.py docstring).
 
-**Deploy state:** **#34–#41 are LIVE** (user restarted after #41; config.toml opted into
-`[listenbrainz]` + `[monitor]`, both validated). **#42/#43 are merged but NOT deployed** — the
-next `sudo systemctl restart cadence` picks them up (code+config only, no migration). Smoke for
-that restart: the Audition tab shows the triage-list toggle and j/k/f/x/d keys work; a rating with
-chips still round-trips; `GET /api/discover/metrics` serves.
+**2026-07-06 added a two-PR follow-on wave** that closed the last two open scoring questions:
+**#45 `graph-affinity-unlock`** (built the disliked-seed cache coverage the #41 graph verdict was
+waiting on, re-ran the gate, recorded the verdict) and **#46 `chips-v2-tag-targeted`** (the chip
+vocabulary v2 that was "in design discussion" last passdown). `main` `68369f7`, suite **330 pass /
+5 smoke deselected** — this is the current combined figure; the "308" above is the 07-05 snapshot.
+With these two, the rec-engine roadmap's scoring items are all either shipped-or-decided; only
+**#6 (preview telemetry)** and **#8 (acoustic taste vector)** remain, and both are being built in
+parallel right now — after them the roadmap (`~/cadence-rec-engine-roadmap.md`) is exhausted.
+
+**Deploy state:** **#34–#43 are LIVE** (service restarted **2026-07-06 06:50** with code through
+#43; config.toml opted into `[listenbrainz]` + `[monitor]`, both validated). **#45/#46 are merged
+but NOT yet deployed** — the next `sudo systemctl restart cadence` picks them up (code+config only,
+no migration) AND fires the chips-v2 one-shot redistill (see below — **it needs Ollama reachable at
+that restart**). Smoke for that restart: the graph term stays 0 (self-gated) so audition ranks are
+unchanged; a rating still offers the chip vocab (now `too_mellow`/`too_harsh` + the track's own
+tags as `± tag:` chips) and round-trips; `GET /api/discover/metrics` serves.
 
 **The measurement layer is the big shift — every scoring change now has an acceptance gate:**
 - **`eval.py` (#39):** leave-one-out AUC over all rated tracks using the production
   `score_candidate` + deterministic profile floor (LLM skipped; held-out row excluded from profile
   AND ScoringContext AND neighbor affinity). Persists `taste_auc`/`taste_calibration_json` in
   `settings`; recomputed at every profile rebuild; why-panel shows calibrated deciles.
-  **Live baseline: AUC 0.6182, n=270 (68 pos / 202 neg).** Validate on a **/tmp copy** of the live
-  DB — never write `var/cadence.db`.
+  **Baseline progression, n=270 (68 pos / 202 neg):** #39 established **0.6182** → chip polarity
+  #42 **0.6192** → chips-v2 aliases #46 **0.6283** (a floor — measured before the redistill runs).
+  Validate on a **/tmp copy** of the live DB — never write `var/cadence.db`.
 - **`outcomes.py` (#38):** append-only `audition_outcomes` ledger (kept/rejected/deleted, score
   snapshotted BEFORE promotion NULLs it, provenance). `GET /api/discover/metrics` + "Discovery
   performance" Settings panel: keep-rate, 30-day trend, per-provenance breakdown — this is what
@@ -37,12 +48,16 @@ chips still round-trips; `GET /api/discover/metrics` serves.
 
 **Gate verdicts so far:** chip polarity (#42) **passed** — 0.6182 → **0.6192** at the shipped
 `[discovery].chip_weight=1.0` (monotone to 0.6217 @ 3.0; kept 1.0 to avoid overfitting n=270).
-Graph affinity (#41) **failed and ships OFF** (`graph_bonus=0.0`): best tuned Δ was +0.0005
-(noise). Root cause, not a dead end: `lastfm_similar_cache` only holds **liked** seeds'
-neighbourhoods (11 lists; 2 disliked artists covered), and downvoted auditions were themselves
-drawn from those neighbourhoods — negatives actually sit *closer* (mean affinity +0.093 vs +0.077).
-**The unlock is to seed disliked artists' similar lists into the cache, re-run the gate, and flip
-`graph_bonus` if it clears** (see Deferred).
+Chip vocab v2 (#46) **passed** — 0.6192 → **0.6283 from the legacy-alias remap alone** (a floor;
+the redistill that re-emits notes under the v2 prompt hasn't run yet). Graph affinity — the #41
+"failed OFF" verdict is now **fully resolved, not merely suspected: it STAYS OFF** (`graph_bonus=0.0`).
+#45 built the missing coverage (idle `fetch_disliked_similar` pass drips 👎-artists' similar lists
+into `lastfm_similar_cache`; **disliked seeds 2→137, rated-artist coverage 66%→92%**) and re-ran the
+gate — the term is **monotone worse with coverage closed: AUC 0.6192→0.6135 @ `graph_bonus=1.0`**.
+Root cause holds at this data volume: positive and negative neighbourhoods overlap too much at n=270
+for the signed affinity to separate. **This is a decided negative, not a pending unlock** — the
+infrastructure (fetch pass + self-gate) merged so a *future, higher-volume* re-test is a one-line
+`graph_bonus` flip, but nothing to act on today (see Deferred).
 
 **Also shipped in the wave (quick recall):** `feedback_at` column + 180d half-life decay
 (floor 0.25×; legacy undated ratings sit at the floor; fixed `_gather_rated`'s id-order-as-recency
@@ -51,23 +66,27 @@ delete, AND new `POST /api/discover/verdict-batch` endpoints; batch bumps `ratin
 ONCE (#43). Triage list mode with keyboard + bulk drop-below-score / kill-this-seed (#43).
 `taste.REASON_CHIPS` polarity map, JS↔Python consistency-tested (#42).
 
-**▶ NEXT (open, in rough order):** (a) **chip vocabulary v2** — live-data probe (2026-07-05)
-shows `wrong_energy` is 24× and nearly always means *too mellow* (LLM-distilled cousins:
-too_calm/too_chill/sleepy/low_energy/too_soft), `no_soundtracks`/`indie` chips directly match
-frequent crowd tags (soundtrack 26×, indie 44×), and the LLM invents synonym pairs
-(not_for_running vs not_good_for_running) — design discussion with the user in progress;
-(b) **graph-term unlock** (disliked-seed cache coverage, above); (c) roadmap **#6** preview
-play/skip telemetry (reserved `play_count` column); (d) roadmap **#8** librosa acoustic taste
-vector (the L-sized one — nearest-centroid over MFCC/chroma features, sound at small n);
-(e) the smaller deferred items below. Rejected-for-now list unchanged (LLM reranker,
-explore/exploit tuning, label mining, duels, auto-tuned weights — gated on ledger evidence).
+**▶ NEXT (open, in rough order):** (a) **fire the chips-v2 redistill** — the next restart deploys
+#46 and runs the one-shot pass, but the re-distillation itself only happens as the worker's
+characterize idle tier drains, and **it needs Ollama reachable** (a keyless/offline restart resets
+`chars_done` but leaves the re-emit pending); re-measure the AUC once it completes (0.6283 is the
+alias-only floor). (b) roadmap **#6** preview play/skip telemetry (reserved `play_count` column);
+(c) roadmap **#8** librosa acoustic taste vector (the L-sized one — nearest-centroid over
+MFCC/chroma features, sound at small n) — **#6 and #8 are being built in parallel right now**;
+(d) the smaller deferred items below. Graph-term unlock and chip vocab v2 have both **shipped and
+been decided** — they are no longer NEXT (graph verdict above; chips-v2 in the ledger). Rejected-for-now
+list unchanged (LLM reranker, explore/exploit tuning, label mining, duels, auto-tuned weights —
+gated on ledger evidence).
 
 **How the scorer works** (`discover.py`, for when you extend it):
 `score = Σ tag_weight(candidate tags) + artist_weight(artist) + graph_bonus·neighbour-affinity
 + harmonic-fit + novelty`, written to the **`candidate_score`** column (R1-reserved — no
 migration). The taste terms are signed, so "− disliked" is just the profile's negative weights (no
-separate term); chip tokens (#42) live inside `tag_weights`; profile weights carry the
-`feedback_at` half-life decay (#40); the graph term (#41) is currently weight-0. Read the R4a
+separate term); chip tokens (#42, and #46's tag-targeted `tag:±` chips) live inside `tag_weights`;
+profile weights carry the `feedback_at` half-life decay (#40); the graph term (#41/#45) is
+weight-0 AND self-gated (`build_neighbor_affinity` returns an empty map until ≥
+`graph_min_disliked_seeds` cached seeds carry a negative weight, so it can never regress to the
+rejected liked-only regime even if `graph_bonus` is raised early). Read the R4a
 profile via **`taste.load_profile(conn)`**; `discover.build_scoring_context(conn, cfg)` bundles it
 with the dominant tempo bands + library tag-counts + neighbor affinity into a `ScoringContext`,
 and `score_candidate(*, tags, artist, bpm, ctx)` is the pure, testable core. **Any change here
@@ -91,8 +110,9 @@ the "52 ratings" figure in the roadmap doc is stale; the rated set grew ~5× dur
 test-drive, so scoring changes have real signal to be judged against. 106 rated tracks carry
 free-text notes (a rich, under-mined vein — see chip vocab v2 in Deferred).
 
-**Deploy status:** merged through `PR #43`; live service runs `#41`-era code — **#42/#43 await the
-next restart**, see NOW/NEXT. (Reminder for static-asset changes: the §6 `no-cache` middleware
+**Deploy status:** live service runs **#43**-era code (restarted 2026-07-06 06:50) — **#45/#46 await
+the next restart** (which also fires the chips-v2 redistill; needs Ollama), see NOW/NEXT. (Reminder
+for static-asset changes: the §6 `no-cache` middleware
 forces browser revalidation, so a hard-refresh shouldn't be needed if the UI looks stale — check
 that middleware first.)
 
@@ -218,29 +238,34 @@ that middleware first.)
 ## Deferred — open
 
 - [ ] **Rec-engine roadmap, remaining items** (full doc at `~/cadence-rec-engine-roadmap.md`;
-      items 1–5+7 shipped 2026-07-05): **#6 preview play/skip telemetry** (reserved `play_count`
-      column + additive `listen_ms`/`skip_count`; sendBeacon endpoint, no `updated_at` bump; feeds
-      the ledger; separable capped scoring term) and **#8 acoustic taste vector** (L — librosa
+      items 1–5+7 shipped 2026-07-05, graph-unlock #45 + chip vocab v2 #46 on 2026-07-06 — the rest
+      of the doc is these two): **#6 preview play/skip telemetry** (reserved `play_count` column +
+      additive `listen_ms`/`skip_count`; sendBeacon endpoint, no `updated_at` bump; feeds the
+      ledger; separable capped scoring term) and **#8 acoustic taste vector** (L — librosa
       MFCC/contrast/chroma features + `features_done` flag via the worker idle-tier pattern;
       nearest-centroid liked/disliked term; must pass the eval gate, esp. on the tag-poor subset).
-- [ ] **Chip vocabulary v2** (design discussion with user in progress, 2026-07-05). Live-data
-      evidence: `wrong_energy` (24×, the top chip) is directionally ambiguous but its LLM-distilled
-      cousins (too_calm/too_chill/sleepy/low_energy/too_soft) say it nearly always means *too
-      mellow* → split into directional chips with matchable tokens (chill/ambient/downtempo).
-      `no_soundtracks` and `indie` chips map straight onto frequent crowd tags (soundtrack 26×,
-      indie 44×) — the highest-value matchable negatives. LLM distillation invents synonyms
-      (not_for_running vs not_good_for_running) → canonicalize in `taste.REASON_CHIPS`. Strongest
-      candidate idea: **tag-targeted feedback** — on rating, offer the track's own tags as ± chips
-      so "wrong genre" becomes a signed weight on the *specific* offending tag (matchable by
-      construction; solves the several-genres-per-track ambiguity). Any change must hold the eval
-      gate; legacy chip names must stay in the polarity map for history.
-- [ ] **Graph-term unlock.** `graph_bonus` shipped 0.0 because the similar cache has liked-seed
-      coverage only (11 lists, 2 disliked artists). Add disliked artists to the similar-cache fetch
-      (same empty-vs-failed rules), re-run the eval gate, raise `graph_bonus` if it clears. One-line
-      config flip once the data supports it.
-- [ ] **Align the LLM taste-profile prompt with `taste.REASON_CHIPS`.** The LLM profile digest sees
-      raw chip names but not the polarity/token expansion; only the deterministic floor (what the
-      eval grades and the fallback) folds them. Low urgency (#42 follow-up).
+      **Both are being built in parallel right now**; once merged the roadmap is exhausted.
+- [ ] **Run the chips-v2 redistill (needs Ollama at restart).** #46 shipped a one-shot,
+      settings-gated pass (`chips_v2_redistilled` key, `worker.redistill_notes_for_chips_v2`, fired
+      from app startup) that resets `chars_done=0` on every rated+noted track so the characterize
+      idle tier re-distills their notes under the v2 prompt (canonical vocab + `tag:±` emission).
+      The reset fires at the next restart, but **the actual re-distillation only happens as the
+      worker drains and requires Ollama reachable** — a keyless/offline restart leaves the re-emit
+      pending. The 0.6283 AUC is the alias-only floor; **re-measure once the redistill completes**
+      (a note-rich vein — 106 rated tracks carry free-text — so there is headroom above the floor).
+- [ ] **Graph term — re-test at higher rating volume only.** #45 CLOSED the coverage gap (idle
+      `fetch_disliked_similar` pass + `[discovery].disliked_seed_batch`; disliked seeds 2→137,
+      rated-artist coverage 66%→92%) and re-ran the gate: the term is **monotone worse even with
+      coverage** (0.6192→0.6135 @ `graph_bonus=1.0`) because pos/neg neighbourhoods overlap too much
+      at n=270. **This is decided OFF, not pending.** The infrastructure and the `graph_min_disliked_seeds`
+      self-gate are merged, so the *only* open action is to **re-run the eval gate at a materially
+      larger rated set** and flip `graph_bonus` off 0.0 iff it finally clears — a one-line config
+      change, no code. Don't re-attempt until rating volume has grown well past 270.
+- [ ] **Align the LLM taste-profile *digest* prompt with `taste.REASON_CHIPS`.** #46 taught the
+      *distillation* prompt (`_CHARACTERIZE_SYSTEM`) the canonical vocab + `tag:±` emission, but the
+      `summarize_taste` profile digest still sees raw chip names, not the polarity/token expansion;
+      only the deterministic floor (what the eval grades and the fallback) folds them. Even lower
+      urgency now that the distill side is aligned (#42/#46 follow-up).
 - [ ] **`dup_review` dashboard surfacing.** PR #36 flags fuzzy near-dupes in the new `dup_review`
       column but nothing shows them yet — needs a "possible duplicate of #N" chip + a resolve
       (dismiss / confirm-demote) action.
@@ -264,6 +289,28 @@ that middleware first.)
 
 ## Release ledger (newest first — full detail in git / Cadence.md)
 
+- **Graph-affinity unlock (verdict: STAYS OFF) + chip vocab v2.** `PR #45` (`graph-affinity-unlock`,
+  `27edae0`) + `PR #46` (`chips-v2-tag-targeted`, `4917543`), merged 2026-07-06, `main` `68369f7`,
+  suite **330**. #45: idle `fetch_disliked_similar` pass drips 👎-artists' Last.fm similar lists into
+  `lastfm_similar_cache` (`[discovery].disliked_seed_batch=5`, 0 disables) so `build_neighbor_affinity`'s
+  negative side gets real coverage; `[discovery].graph_min_disliked_seeds=10` self-gate returns an
+  empty affinity map (term contributes 0) until ≥10 cached seeds carry a negative weight — the
+  liked-only regime #41's gate rejected can never recur, whatever `graph_bonus` is set to. **Verdict:
+  coverage closed (disliked seeds 2→137, rated-artist coverage 66%→92%) but the LOO gate STILL
+  rejects — AUC 0.6192→0.6135 @ `graph_bonus=1.0`, monotone worse** (pos/neg neighbourhoods overlap
+  at n=270). `graph_bonus` stays 0.0; infra + self-gate merged so a future higher-volume re-test is
+  a config flip, not code. #46: chip vocab v2 — `wrong_energy` split into `too_mellow` (matchable
+  tokens chill/ambient/downtempo/calm — a live probe showed its 24 uses nearly always meant
+  *too-little-energy*) and `too_harsh`; `not_for_running` canonicalizes the LLM's
+  not_for_running/not_good_for_running synonym pair; `_LEGACY_CHIPS` read-time alias map +
+  `_LEGACY_TOKEN_CHIPS` (`no_soundtracks`→−soundtrack) keep months of history's teeth with **no
+  migration**; **tag-targeted `tag:±<tag>` chips** whose vocabulary is the candidate's own tags
+  (matchable by construction; chip sign dominates rating sign per #42); librarian distill prompt v2
+  (`_CHARACTERIZE_SYSTEM` canonical vocab + tag-targeted emission); one-shot settings-gated redistill
+  (`chips_v2_redistilled`, `worker.redistill_notes_for_chips_v2`, fired at app startup) resets
+  `chars_done` on rated+noted tracks so the characterize idle pass re-emits under the v2 prompt —
+  **NEEDS OLLAMA REACHABLE at next restart**. LOO gate PASSED **0.6192→0.6283 from the alias remap
+  alone** (a floor; redistill not yet run). ⚠️ await restart (deploys both + fires the redistill).
 - **Roadmap 5+7 — batch triage + chip polarity.** `PR #43` (`audition-batch-triage`) + `PR #42`
   (`taste-reason-chip-polarity`), suite **308**. #43: verdict logic factored into shared
   `_rate_track`/`_delete_track_row` (one write path); `POST /api/discover/verdict-batch`
