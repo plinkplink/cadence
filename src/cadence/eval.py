@@ -45,6 +45,17 @@ CALIBRATION_KEY = "taste_calibration_json"
 _POSITIVE = (1, 2)   # 👍 / 🔥
 _NEGATIVE = (-1,)    # 👎
 
+# Roadmap #8 gate: a row is "tag-poor" when its crowd `lastfm_tags` are empty or thin (≤ this many).
+# This is the population the acoustic content term is meant to rescue — crate-digger candidates whose
+# every metadata term is ~0 — so the harness reports AUC on this subset *alongside* the overall AUC,
+# letting the orchestrator judge whether `acoustic_bonus > 0` earns its keep exactly where tags fail.
+_TAG_POOR_MAX_TAGS = 1
+
+
+def _is_tag_poor(row: dict) -> bool:
+    """True when a rated row carries ≤ `_TAG_POOR_MAX_TAGS` crowd `lastfm_tags` (the acoustic subset)."""
+    return len(discover._decode(row.get("lastfm_tags"))) <= _TAG_POOR_MAX_TAGS
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -59,8 +70,8 @@ def _rated_rows(conn) -> list[dict]:
     #7) feeds the chip polarity signal in the *profile* build only; a held-out row is scored by its
     `_candidate_tags` (which never reads chips), so the row's own chips cannot leak into its score."""
     rows = conn.execute(
-        "SELECT feedback, feedback_at, artist, bpm, lastfm_tags, subgenre, genre, mood, reason_tags "
-        "FROM tracks WHERE feedback IN (-1, 1, 2) ORDER BY feedback_at DESC, id DESC"
+        "SELECT feedback, feedback_at, artist, bpm, lastfm_tags, subgenre, genre, mood, reason_tags, "
+        "audio_features FROM tracks WHERE feedback IN (-1, 1, 2) ORDER BY feedback_at DESC, id DESC"
     ).fetchall()
     return [dict(r) for r in rows]
 
@@ -80,8 +91,10 @@ def _loo_context(
     contribute to the affinity map that scores it. This holds for the *negative* side too (the
     graph-affinity unlock): a held-out 👎 whose artist no other row downvotes carries no negative
     weight in the `others` profile, so its cached similar list neither pushes candidates down nor
-    counts toward the disliked-seed self-gate for that fold. Everything else (the bonus weights) is
-    config.
+    counts toward the disliked-seed self-gate for that fold. The roadmap #8 acoustic model is
+    likewise fit from `others` alone — the held-out row's own vector enters neither the liked/disliked
+    centroids nor the standardization basis, the same leakage guard the profile weights follow.
+    Everything else (the bonus weights) is config.
 
     The floor is built with the *same* recency decay production uses (`[discovery].taste_halflife_days`
     over `feedback_at`), so the harness grades what the live scorer actually computes rather than an
@@ -108,9 +121,11 @@ def _loo_context(
             similar_cache or {}, profile.artist_weights,
             min_disliked_seeds=cfg.discovery.graph_min_disliked_seeds,
         ),
+        acoustic=discover.build_acoustic_model(others),
         harmonic_bonus=cfg.discovery.harmonic_bonus,
         novelty_bonus=cfg.discovery.novelty_bonus,
         graph_bonus=cfg.discovery.graph_bonus,
+        acoustic_bonus=cfg.discovery.acoustic_bonus,
     )
 
 
@@ -126,7 +141,8 @@ def score_loo(
     for i, held in enumerate(rows):
         ctx = _loo_context(rows[:i] + rows[i + 1:], cfg, similar_cache)
         score = discover.score_candidate(
-            tags=discover._candidate_tags(held), artist=held["artist"], bpm=held["bpm"], ctx=ctx
+            tags=discover._candidate_tags(held), artist=held["artist"], bpm=held["bpm"], ctx=ctx,
+            features=discover._decode(held.get("audio_features")),
         )
         out.append((held["feedback"], score))
     return out
@@ -216,11 +232,19 @@ def evaluate_rows(
     labelled = score_loo(rows, cfg, similar_cache)
     n_pos = sum(1 for fb, _ in labelled if fb in _POSITIVE)
     n_neg = sum(1 for fb, _ in labelled if fb in _NEGATIVE)
+    # Roadmap #8 gate: the same LOO scores restricted to the tag-poor rows, so the AUC gain the
+    # acoustic term is supposed to deliver *specifically where crowd tags fail* is directly readable
+    # alongside the overall number (None when that subset lacks both classes — nothing to separate).
+    tag_poor = [lab for row, lab in zip(rows, labelled) if _is_tag_poor(row)]
     return {
         "n": len(rows),
         "n_pos": n_pos,
         "n_neg": n_neg,
         "auc": ranking_auc(labelled),
+        "auc_tag_poor": ranking_auc(tag_poor),
+        "n_tag_poor": len(tag_poor),
+        "n_tag_poor_pos": sum(1 for fb, _ in tag_poor if fb in _POSITIVE),
+        "n_tag_poor_neg": sum(1 for fb, _ in tag_poor if fb in _NEGATIVE),
         "calibration": _calibrate(labelled),
         "computed_at": _now_iso(),
     }
@@ -246,10 +270,18 @@ def recompute_and_store(db: Database, cfg: Config) -> dict:
         "n_pos": result["n_pos"],
         "n_neg": result["n_neg"],
         "auc": result["auc"],
+        # Roadmap #8: the tag-poor-subset AUC + counts, persisted beside the overall number so the
+        # dashboard/orchestrator can read the acoustic term's effect where crowd tags are absent.
+        "auc_tag_poor": result["auc_tag_poor"],
+        "n_tag_poor": result["n_tag_poor"],
+        "n_tag_poor_pos": result["n_tag_poor_pos"],
+        "n_tag_poor_neg": result["n_tag_poor_neg"],
         **result["calibration"],
     }))
-    log.info("back-test: auc=%s over n=%d (%d+/%d-)",
-             result["auc"], result["n"], result["n_pos"], result["n_neg"])
+    log.info("back-test: auc=%s over n=%d (%d+/%d-); tag-poor auc=%s over n=%d (%d+/%d-)",
+             result["auc"], result["n"], result["n_pos"], result["n_neg"],
+             result["auc_tag_poor"], result["n_tag_poor"],
+             result["n_tag_poor_pos"], result["n_tag_poor_neg"])
     return result
 
 
@@ -271,6 +303,11 @@ def load_eval(conn) -> dict:
         "n": cal.get("n", 0),
         "n_pos": cal.get("n_pos", 0),
         "n_neg": cal.get("n_neg", 0),
+        # Roadmap #8 tag-poor-subset gate (absent in pre-#8 stored blobs → None/0, back-compatible).
+        "auc_tag_poor": cal.get("auc_tag_poor"),
+        "n_tag_poor": cal.get("n_tag_poor", 0),
+        "n_tag_poor_pos": cal.get("n_tag_poor_pos", 0),
+        "n_tag_poor_neg": cal.get("n_tag_poor_neg", 0),
         "computed_at": cal.get("computed_at"),
         "calibration": cal,
     }

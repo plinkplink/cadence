@@ -93,6 +93,7 @@ class Worker:
         probe: Callable[..., AudioFacts] = pipeline.probe,
         measure_loudness: Callable[..., float] = pipeline.measure_loudness,
         detect_bpm: Callable[..., float] = pipeline.detect_bpm,
+        extract_features: Callable[..., list[float]] = pipeline.extract_audio_features,
         detect_silence: Callable[..., tuple[float, float]] = pipeline.detect_silence_trim,
         detect_drop: Callable[..., float] = pipeline.detect_drop,
         clean_tags: Callable[..., TagSet] = librarian.clean_tags,
@@ -109,6 +110,7 @@ class Worker:
         self._probe = probe
         self._measure_loudness = measure_loudness
         self._detect_bpm = detect_bpm
+        self._extract_features = extract_features
         self._detect_silence = detect_silence
         self._detect_drop = detect_drop
         self._clean_tags = clean_tags
@@ -386,6 +388,22 @@ class Worker:
                 self._set(track_id, error_msg=f"bpm: {e}")
                 log.warning("track %s BPM detection failed: %s", track_id, e)
 
+        # Roadmap #8 acoustic taste vector: the compact librosa content descriptor, from the same
+        # ffmpeg→WAV path BPM uses. Best-effort and fault-isolated like the others — `features_done`
+        # flips only on a successful extraction; a transient DSP failure is logged and retried on a
+        # later idle pass (mirrors the BPM pass, its closest sibling). The vector is stored as JSON;
+        # the nearest-centroid `acoustic_term` reads it at scoring time. Never bakes audio → the
+        # library stays a pristine bitstream.
+        if not row["features_done"]:
+            try:
+                features = self._extract_features(path)
+                self._set(track_id, audio_features=json.dumps(features), features_done=1)
+                log.info("track %s acoustic features extracted (%d dims)", track_id, len(features))
+                progress = True
+            except PipelineError as e:
+                self._set(track_id, error_msg=f"features: {e}")
+                log.warning("track %s feature extraction failed: %s", track_id, e)
+
         # Auto-silence-trim: detect leading/trailing silence and store the trim points
         # (measure-only; the cut is applied at Phase 4 export, like loudness gain). Tag-
         # independent and order-free, alongside loudness/BPM. `trim_start_sec IS NULL` is the
@@ -632,7 +650,7 @@ class Worker:
         pending = [
             "loudness_done = 0", "bpm IS NULL", "tags_cleaned = 0", "art_done = 0",
             "fingerprint IS NULL", "trim_start_sec IS NULL", "preview_start_sec IS NULL",
-            "chars_done = 0",
+            "chars_done = 0", "features_done = 0",
         ]
         if self.cfg.lastfm.active:
             pending.append("lastfm_done = 0")
@@ -640,7 +658,8 @@ class Worker:
         return conn.execute(
             "SELECT id, youtube_id, filepath, raw_title, channel, artist, title, duration_sec, "
             "loudness_done, bpm, tags_cleaned, art_done, fingerprint, trim_start_sec, "
-            "preview_start_sec, notes, reason_tags, chars_done, lastfm_done FROM tracks "
+            "preview_start_sec, notes, reason_tags, chars_done, lastfm_done, features_done "
+            "FROM tracks "
             "WHERE status = 'ready' AND (" + " OR ".join(pending) + ") "
             "ORDER BY id LIMIT 1"
         ).fetchone()

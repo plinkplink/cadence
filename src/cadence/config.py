@@ -150,6 +150,7 @@ class Discovery:
     novelty_bonus: float        # weight of the novelty term (rewards liked-but-rare tags)
     graph_bonus: float          # weight of the Last.fm graph-affinity term (roadmap #4; 0 disables)
     graph_min_disliked_seeds: int  # self-gate: graph term stays 0 until this many 👎 seeds are cached
+    acoustic_bonus: float       # weight of the nearest-centroid acoustic term (roadmap #8; 0 disables)
     score_floor: float          # drop a candidate before download if its provisional score is below this
     # Roadmap #6 implicit preview telemetry. `implicit_bonus` weights the separable, capped play/skip
     # term in `score_candidate` (0 = OFF, the opt-in default — single-user implicit signal is noisy
@@ -355,6 +356,7 @@ def from_dict(data: dict) -> Config:
             novelty_bonus=float(disc.get("novelty_bonus", 0.5)),
             graph_bonus=float(disc.get("graph_bonus", 0.0)),
             graph_min_disliked_seeds=int(disc.get("graph_min_disliked_seeds", 10)),
+            acoustic_bonus=float(disc.get("acoustic_bonus", 0.5)),
             score_floor=float(disc.get("score_floor", 0.0)),
             implicit_bonus=float(disc.get("implicit_bonus", 0.0)),
             implicit_dwell_sec=float(disc.get("implicit_dwell_sec", 20.0)),

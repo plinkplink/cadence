@@ -45,16 +45,19 @@ def _ctx(*, tag_weights=None, artist_weights=None, bands=None, library_counts=No
 
 def _audition(db, *, youtube_id, artist=None, bpm=None, lastfm_tags=None, subgenre=None,
               genre=None, mood=None, status="ready", tags_cleaned=1, chars_done=1,
-              candidate_score=None, feedback=None, source_kind="audition"):
+              features_done=1, audio_features=None, candidate_score=None, feedback=None,
+              source_kind="audition"):
     now = "2026-01-01T00:00:00+00:00"
     db.conn().execute(
         "INSERT INTO tracks (youtube_id, source_url, raw_title, artist, bpm, lastfm_tags, "
-        "subgenre, genre, mood, status, tags_cleaned, chars_done, candidate_score, feedback, "
-        "source_kind, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "subgenre, genre, mood, status, tags_cleaned, chars_done, features_done, audio_features, "
+        "candidate_score, feedback, source_kind, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (youtube_id, f"https://y/{youtube_id}", "raw", artist, bpm,
          json.dumps(lastfm_tags) if lastfm_tags else None, subgenre, genre, mood,
-         status, tags_cleaned, chars_done, candidate_score, feedback, source_kind, now, now),
+         status, tags_cleaned, chars_done, features_done,
+         json.dumps(audio_features) if audio_features else None,
+         candidate_score, feedback, source_kind, now, now),
     )
     db.conn().commit()
 
@@ -294,11 +297,13 @@ def test_score_auditions_skips_unenriched_and_already_scored(db, cfg):
     _set_profile(db, tag_weights={"dnb": 1.0})
     _audition(db, youtube_id="nobpm000000", subgenre="dnb", bpm=None)            # not enriched
     _audition(db, youtube_id="nochar00000", subgenre="dnb", bpm=174, chars_done=0)  # not enriched
+    _audition(db, youtube_id="nofeat00000", subgenre="dnb", bpm=174, features_done=0)  # not featurized
     _audition(db, youtube_id="done0000000", subgenre="dnb", bpm=174, candidate_score=5.0)  # scored
     _audition(db, youtube_id="ready0000000", subgenre="dnb", bpm=174)            # ← only this one
     n = discover.score_auditions(db, cfg)
     assert n == 1
     assert _score_of(db, "nobpm000000") is None
+    assert _score_of(db, "nofeat00000") is None         # features_done=0 gate holds
     assert _score_of(db, "done0000000") == 5.0          # untouched
     assert _score_of(db, "ready0000000") is not None
 
