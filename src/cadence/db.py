@@ -78,6 +78,15 @@ CREATE TABLE IF NOT EXISTS tracks (
     -- rating time (feedback never bumps it, or a device re-bake would fire), and `id` is only ingest
     -- order. The feedback endpoint stamps it WITHOUT bumping `updated_at`.
     feedback_at       TEXT,
+    -- Roadmap #8 acoustic taste vector (additive). `audio_features` is the compact librosa content
+    -- descriptor (JSON array of `pipeline._FEATURE_DIM` floats: MFCC + spectral-contrast + chroma +
+    -- tempo) the nearest-centroid `acoustic_term` scores against — the content signal for candidates
+    -- whose crowd metadata is empty. `features_done` is its idle-pass done-flag (mirrors
+    -- loudness_done/chars_done): the worker computes the vector once per track from the same
+    -- ffmpeg→WAV path BPM uses. Both nullable/0-default so existing rows backfill on the next idle
+    -- sweep and the term simply stays 0 for a track until its vector exists.
+    audio_features    TEXT,
+    features_done     INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (playlist_id) REFERENCES playlists(id)
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_status ON tracks(status);
@@ -202,6 +211,10 @@ class Database:
         # Roadmap #3 rating recency (see SCHEMA above). Nullable — existing ratings backfill to NULL
         # (undated), which the taste decay treats as oldest (floor weight, never zero).
         "feedback_at": "TEXT",
+        # Roadmap #8 acoustic taste vector (see SCHEMA above). Nullable/0-default — existing tracks
+        # backfill their vector on the worker's next idle sweep; the term is inert until then.
+        "audio_features": "TEXT",
+        "features_done": "INTEGER NOT NULL DEFAULT 0",
     }
 
     @classmethod

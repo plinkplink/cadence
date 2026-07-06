@@ -83,6 +83,23 @@ graph_bonus    = 0.0        # weight of the Last.fm graph-affinity term (back-te
 graph_min_disliked_seeds = 10  # self-gate: the graph term stays 0 until at least this many 👎 artists
                             # have similar-cache coverage, so a fresh deploy can never fire the rejected
                             # liked-only signal even if graph_bonus is raised before coverage exists.
+# Acoustic taste vector (roadmap #8) — the CONTENT term. The worker extracts a compact librosa vector
+# per track (MFCC + spectral-contrast + chroma + tempo; stored in `audio_features`, no new packages)
+# and forms liked/disliked centroids from your rated tracks; a candidate scores
+#   acoustic_bonus · [ cos(vec, liked_centroid) − cos(vec, disliked_centroid) ].
+# This is the ONLY signal for crate-digger candidates with empty crowd metadata (no `lastfm_tags`,
+# unrated artist) — where tag/artist/graph terms are all ~0 — so it's judged on the *tag-poor subset*
+# AUC the back-test reports (eval.py `auc_tag_poor`), not just overall. Two normalization guards keep
+# it honest across noisy YouTube rips: the waveform is RMS-normalized before extraction (loudness-
+# invariant), and every feature dimension is standardized against the rated set before the cosine, so
+# no feature family (the large-magnitude MFCCs) swamps it and no single axis dominates the disliked
+# centroid. DEFAULT OFF (0.0): ship it off exactly like the graph term until the tag-poor-subset gate
+# clears on the live DB — raise it only if `auc_tag_poor` improves with the term on (and keep it LOW
+# vs. the tag weights even then, so a crude content proxy never overrides real crowd metadata). The
+# term stays 0 anyway until both liked and disliked sides have enough featurized coverage to form a
+# two-sided centroid. (Upgrade path noted — CLAP/PANNs/OpenL3 embeddings — but NOT taken: large torch
+# deps violate the CPU-light, single-serial-worker ethos.)
+acoustic_bonus = 0.0        # weight of the nearest-centroid acoustic content term (back-tested OFF; 0 disables)
 taste_halflife_days = 180   # recency half-life (days) for a rating's weight in the taste profile: a
                             # rating this many days old counts half as much as a fresh one, so the
                             # profile tracks taste drift. Floored at 0.25× (a hard-won 👎 never fully

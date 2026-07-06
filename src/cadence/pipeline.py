@@ -261,6 +261,84 @@ def detect_bpm(path: Path) -> float:
     return bpm
 
 
+# --- Roadmap #8: acoustic taste vector (compact librosa content features) -------
+#
+# A small, fixed-length timbre/harmony/rhythm descriptor per track, extracted from the SAME
+# ffmpeg→WAV→librosa path `detect_bpm` uses (respect the import-discipline gotcha: librosa is
+# imported *inside* the function, never at module load). It's the raw material for the nearest-
+# centroid `acoustic_term` in `discover.score_candidate` — the content signal for the crate-digger
+# candidates whose crowd metadata is empty (`lastfm_tags=[]`, unrated artist), where every other
+# term is ~0. ZERO new packages: librosa is already the BPM dep; deliberately NOT CLAP/PANNs/OpenL3
+# (large torch deps that violate the CPU-light ethos — noted as an upgrade path, not taken).
+#
+# **Composition** (`_FEATURE_DIM` = 33 floats, order is load-bearing — the scorer standardizes by
+# position, so it must never be reshaped for an existing DB):
+#   * MFCC means            — 13 (timbre / spectral envelope: "what it sounds like")
+#   * spectral-contrast means — 7 (peak-to-valley energy per octave band: bright vs. muddy)
+#   * chroma means          — 12 (pitch-class energy: harmonic/tonal colour, key-agnostic)
+#   * global tempo          —  1 (rhythm; same estimator as detect_bpm)
+#
+# **Loudness normalization across YouTube rips.** Rips vary wildly in level, and MFCC[0] is the
+# log-energy term — a loud rip and a quiet one of the *same* track would otherwise land far apart.
+# We divide the waveform by its RMS before extraction, so the descriptor is level-invariant at
+# source. (A second, orthogonal guard lives in the scorer: per-dimension standardization across the
+# rated set, so no feature *family* — e.g. the large-magnitude MFCCs — swamps the cosine.)
+_FEATURE_SR = 22050        # analysis sample rate (matches the BPM decode)
+_N_MFCC = 13               # MFCC coefficients kept (means over time)
+_FEATURE_DIM = 33          # 13 MFCC + 7 spectral-contrast + 12 chroma + 1 tempo (order fixed)
+
+
+def extract_audio_features(path: Path) -> list[float]:
+    """Extract the compact acoustic taste vector (`_FEATURE_DIM` floats) for one track.
+
+    Decodes to a temp mono 22.05kHz WAV via ffmpeg first — same rationale as `detect_bpm`
+    (reliable opus decode, dodges the librosa backend zoo). librosa/numpy are imported *inside*
+    the function (the project's import discipline — heavy libs never load at import time). The
+    waveform is RMS-normalized before extraction so the vector is loudness-invariant across rips
+    (see the module note). Raises PipelineError on any decode/DSP failure or a non-finite result,
+    so the worker's best-effort pass can isolate it and retry — exactly like `detect_bpm`.
+    """
+    import librosa
+    import numpy as np
+    from librosa.feature.rhythm import tempo as estimate_tempo
+
+    path = Path(path)
+    tmp = Path(tempfile.mkstemp(suffix=".wav", prefix="cadence-feat-")[1])
+    try:
+        _run([
+            "ffmpeg", "-nostdin", "-hide_banner", "-y", "-loglevel", "error",
+            "-i", str(path), "-ac", "1", "-ar", str(_FEATURE_SR), str(tmp),
+        ], timeout=300)
+        try:
+            y, sr = librosa.load(str(tmp), sr=None, mono=True)
+            # Loudness normalization: scale to unit RMS so level differences between YouTube rips
+            # of the same track don't move the descriptor (MFCC[0] is the loudness-sensitive term).
+            rms = float(np.sqrt(np.mean(np.square(y)))) if y.size else 0.0
+            if rms > 0.0:
+                y = y / rms
+            mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=_N_MFCC).mean(axis=1)
+            contrast = librosa.feature.spectral_contrast(y=y, sr=sr).mean(axis=1)
+            chroma = librosa.feature.chroma_stft(y=y, sr=sr).mean(axis=1)
+            tempo = float(np.atleast_1d(estimate_tempo(y=y, sr=sr))[0])
+            vec = [*mfcc.tolist(), *contrast.tolist(), *chroma.tolist(), tempo]
+        except Exception as e:  # librosa surfaces a zoo of numeric/IO errors
+            raise PipelineError(f"librosa feature extraction failed for {path}: {e}") from e
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    if len(vec) != _FEATURE_DIM or any(not _finite(x) for x in vec):
+        raise PipelineError(f"acoustic features malformed for {path} (len={len(vec)})")
+    return [round(float(x), 6) for x in vec]
+
+
+def _finite(x: float) -> bool:
+    """True iff x is a real finite number (guards against NaN/inf leaking into the stored vector)."""
+    try:
+        return x == x and x not in (float("inf"), float("-inf"))
+    except (TypeError, ValueError):
+        return False
+
+
 # --- R3 audition loop: drop detection (where the preview should start) ----------
 #
 # A librosa RMS-envelope pass that finds the first sustained energy jump — "the drop" — so the

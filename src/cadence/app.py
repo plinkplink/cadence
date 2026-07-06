@@ -117,6 +117,20 @@ def _attach_score_why(conn, tracks: list[dict], cfg=None) -> None:
             "AND artist IS NOT NULL AND TRIM(artist) != ''"
         ):
             seed_display[discover._norm(r["artist"])] = r["artist"]
+    # Roadmap #8: the acoustic "sounds like your likes" line, only when the term is enabled. The
+    # nearest-centroid model + the scored rows' feature vectors are loaded once (`audio_features` is
+    # kept out of the default row shape to avoid shipping a 33-float array on every track).
+    acoustic_on = bool(cfg and cfg.discovery.acoustic_bonus > 0)
+    acoustic_model = discover.load_acoustic_model(conn) if acoustic_on else None
+    features_by_id: dict = {}
+    if acoustic_model is not None:
+        ids = [t["id"] for t in tracks if t.get("candidate_score") is not None and t.get("id")]
+        if ids:
+            placeholders = ",".join("?" * len(ids))
+            for r in conn.execute(
+                f"SELECT id, audio_features FROM tracks WHERE id IN ({placeholders})", ids
+            ):
+                features_by_id[r["id"]] = discover._decode(r["audio_features"])
     # Roadmap #1: translate the raw score through the stored calibration to a decile-style label
     # ("≈ top-decile match"). Additive — the raw `candidate_score` is still returned untouched.
     calibration = eval.load_eval(conn)["calibration"]
@@ -127,12 +141,16 @@ def _attach_score_why(conn, tracks: list[dict], cfg=None) -> None:
                 seed = discover.top_neighbour_seed(similar_cache, aw, t.get("artist"))
                 if seed:
                     neighbourhood = seed_display.get(seed, seed)
+            acoustic = None
+            if acoustic_model is not None:
+                acoustic = acoustic_model.signed_term(features_by_id.get(t.get("id")))
             t["score_why"] = discover.explain(
                 tags=(t.get("lastfm_tags") or []) + [t.get("subgenre"), t.get("genre"),
                                                       t.get("mood")],
                 artist=t.get("artist"),
                 profile=profile,
                 neighbourhood=neighbourhood,
+                acoustic=acoustic,
             )
             t["score_label"] = eval.score_label(t.get("candidate_score"), calibration)
 

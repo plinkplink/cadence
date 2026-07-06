@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -452,9 +453,12 @@ class ScoringContext:
     bands: list[tuple[float, float, float]] = field(default_factory=list)
     library_counts: Counter[str] = field(default_factory=Counter)
     neighbor_affinity: dict[str, float] = field(default_factory=dict)
+    # Roadmap #8: the nearest-centroid acoustic model (None = no coverage yet → term inert).
+    acoustic: "AcousticModel | None" = None
     harmonic_bonus: float = 1.0
     novelty_bonus: float = 0.5
     graph_bonus: float = 0.0
+    acoustic_bonus: float = 0.0
 
 
 def build_scoring_context(conn, cfg: Config) -> ScoringContext:
@@ -469,9 +473,11 @@ def build_scoring_context(conn, cfg: Config) -> ScoringContext:
             load_similar_cache(conn), profile["artist_weights"],
             min_disliked_seeds=cfg.discovery.graph_min_disliked_seeds,
         ),
+        acoustic=load_acoustic_model(conn),
         harmonic_bonus=cfg.discovery.harmonic_bonus,
         novelty_bonus=cfg.discovery.novelty_bonus,
         graph_bonus=cfg.discovery.graph_bonus,
+        acoustic_bonus=cfg.discovery.acoustic_bonus,
     )
 
 
@@ -591,6 +597,136 @@ def top_neighbour_seed(
     return best_seed
 
 
+# ---- Roadmap #8: acoustic taste vector (nearest-centroid content term) ------
+#
+# `pipeline.extract_audio_features` gives every enriched track a compact librosa vector (MFCC +
+# spectral contrast + chroma + tempo). This term scores a candidate by whether it *sounds like* the
+# tracks the listener liked, minus how much it sounds like the ones they disliked — the content
+# signal for crate-digger candidates with empty crowd metadata (`lastfm_tags=[]`, unrated artist),
+# where the tag/artist/graph terms are all ~0. Nearest-centroid (two mean vectors, not hundreds of
+# coefficients) is one of the few models statistically sound at this rating volume.
+#
+#   acoustic_term = cos(vec, liked_centroid) − cos(vec, disliked_centroid)
+#
+# **Two normalization guards** (the roadmap's "no feature family swamps the cosine" + "guard the
+# disliked centroid against one axis"):
+#   * *Per-dimension standardization.* Raw MFCCs are orders of magnitude larger than chroma, so an
+#     un-standardized cosine would be dictated entirely by the MFCC family. We z-score every
+#     dimension against the rated set (mean/std over ALL rated vectors) before forming centroids or
+#     scoring, so each of the 33 dims contributes on equal footing. A zero-variance dim gets std=1
+#     (it then contributes 0 after centering — never a divide-by-zero).
+#   * *Centroid clamp.* Each centroid dimension is clipped to ±`_ACOUSTIC_CENTROID_CLIP` (in std
+#     units) so a single axis on which the (smaller, tighter) disliked class clusters hard — e.g.
+#     an all-"too-poppy" downvote block — can't dominate the direction the cosine measures against.
+# Built ONLY from stored vectors (no librosa in the scoring path). Ships OFF (`acoustic_bonus=0.0`)
+# until back-tested on the tag-poor subset — the graph-term precedent.
+_ACOUSTIC_CENTROID_CLIP = 2.5   # per-dim centroid clamp in std units (disliked-axis-domination guard)
+_ACOUSTIC_MIN_PER_SIDE = 3      # need ≥ this many liked AND disliked vectors to form a two-sided model
+
+
+@dataclass
+class AcousticModel:
+    """The standardized liked/disliked centroids + the standardization basis — pure and testable.
+
+    `means`/`stds` are the per-dimension standardization parameters fit over ALL rated vectors;
+    `liked_centroid`/`disliked_centroid` are the class means in that standardized space (clamped).
+    `signed_term` maps a raw candidate vector to `cos(vec, liked) − cos(vec, disliked)`; the caller
+    (`score_candidate`) scales that by `[discovery].acoustic_bonus`."""
+    means: list[float] = field(default_factory=list)
+    stds: list[float] = field(default_factory=list)
+    liked_centroid: list[float] = field(default_factory=list)
+    disliked_centroid: list[float] = field(default_factory=list)
+
+    def signed_term(self, features: list[float] | None) -> float:
+        """`cos(vec, liked_centroid) − cos(vec, disliked_centroid)` for a raw candidate vector.
+
+        Returns 0.0 when the candidate has no vector, its length doesn't match the model, or either
+        cosine is undefined (a zero-norm standardized vector). So an un-featurized candidate simply
+        gets no acoustic signal (the term degrades to today's behaviour), never an error."""
+        if not features or len(features) != len(self.means):
+            return 0.0
+        z = _standardize(features, self.means, self.stds)
+        return round(_cosine(z, self.liked_centroid) - _cosine(z, self.disliked_centroid), 4)
+
+
+def _standardize(vec: list[float], means: list[float], stds: list[float]) -> list[float]:
+    """Z-score a vector against the model's per-dimension mean/std (std already floored to ≥ tiny)."""
+    return [(v - m) / s for v, m, s in zip(vec, means, stds)]
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    """Cosine similarity of two equal-length vectors; 0.0 if either has zero magnitude (undefined)."""
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return dot / (na * nb)
+
+
+def build_acoustic_model(rated_rows: list[dict]) -> AcousticModel | None:
+    """Fit liked/disliked centroids from rated tracks' stored vectors — pure, leakage-safe, testable.
+
+    `rated_rows` are dicts carrying `feedback` (−1/1/2) and `audio_features` (the JSON string the DB
+    stores, or None). Rows with no/short/malformed vector are skipped. Returns None — the "no model"
+    sentinel that makes the term inert — unless there are at least `_ACOUSTIC_MIN_PER_SIDE` liked AND
+    disliked vectors (a two-sided centroid needs real coverage on both sides; below that the signal
+    is noise). The standardization basis (`means`/`stds`) is fit over *all* the supplied vectors, so
+    in the eval LOO world — where the caller passes only the *other* rows — the held-out track's own
+    vector enters neither the centroids nor the standardization, the same leakage discipline the
+    profile weights follow."""
+    vecs: list[tuple[int, list[float]]] = []
+    dim = 0
+    for row in rated_rows:
+        v = _decode(row.get("audio_features"))
+        if not v:
+            continue
+        if not dim:
+            dim = len(v)
+        if len(v) != dim or any(not isinstance(x, (int, float)) for x in v):
+            continue
+        vecs.append((row["feedback"], [float(x) for x in v]))
+    liked = [v for fb, v in vecs if fb in (1, 2)]
+    disliked = [v for fb, v in vecs if fb == -1]
+    if len(liked) < _ACOUSTIC_MIN_PER_SIDE or len(disliked) < _ACOUSTIC_MIN_PER_SIDE:
+        return None
+    means = [sum(col) / len(col) for col in zip(*(v for _, v in vecs))]
+    stds = []
+    for i, m in enumerate(means):
+        var = sum((v[i] - m) ** 2 for _, v in vecs) / len(vecs)
+        stds.append(math.sqrt(var) or 1.0)   # a zero-variance dim → std 1 (contributes 0, never ÷0)
+    return AcousticModel(
+        means=[round(m, 6) for m in means],
+        stds=[round(s, 6) for s in stds],
+        liked_centroid=_centroid(liked, means, stds),
+        disliked_centroid=_centroid(disliked, means, stds),
+    )
+
+
+def _centroid(vecs: list[list[float]], means: list[float], stds: list[float]) -> list[float]:
+    """Mean of the standardized `vecs`, per dimension, clamped to ±`_ACOUSTIC_CENTROID_CLIP`."""
+    n = len(vecs)
+    std_vecs = [_standardize(v, means, stds) for v in vecs]
+    clip = _ACOUSTIC_CENTROID_CLIP
+    return [
+        round(max(-clip, min(clip, sum(sv[i] for sv in std_vecs) / n)), 6)
+        for i in range(len(means))
+    ]
+
+
+def load_acoustic_model(conn) -> AcousticModel | None:
+    """Fit the acoustic model from the live DB's rated, featurized tracks (the scoring-path entry).
+
+    Reads every rated track that already carries an `audio_features` vector and hands them to the
+    pure `build_acoustic_model`. Returns None (term inert) until both classes have enough featurized
+    coverage — new installs build it up as the worker's idle feature pass sweeps the library."""
+    rows = conn.execute(
+        "SELECT feedback, audio_features FROM tracks "
+        "WHERE feedback IN (-1, 1, 2) AND audio_features IS NOT NULL"
+    ).fetchall()
+    return build_acoustic_model([dict(r) for r in rows])
+
+
 def _candidate_tags(row) -> list[str]:
     """The tag tokens of a candidate row: crowd `lastfm_tags` + LLM `subgenre`/`genre`/`mood`.
 
@@ -612,23 +748,28 @@ def _unique_norm(tags) -> list[str]:
     return out
 
 
-def score_candidate(*, tags, artist, bpm, ctx: ScoringContext) -> float:
+def score_candidate(*, tags, artist, bpm, ctx: ScoringContext, features=None) -> float:
     """The R4b ranking score for one candidate — pure, so it's deterministically testable.
 
-        score = Σ tag_weight(tags) + artist_weight(artist) + graph-affinity + harmonic-fit + novelty
+        score = Σ tag_weight(tags) + artist_weight(artist) + graph-affinity + acoustic
+                + harmonic-fit + novelty
 
     The tag/artist terms are signed (disliked tokens subtract — that's the "− disliked" term); the
     graph term is the signed Last.fm neighbour affinity of the *artist* (roadmap #4 — the cold-start
-    fill for `artist_term=0`, itself signed and already capped) scaled by `graph_bonus`; harmonic-fit
-    and novelty are non-negative bonuses scaled by their configured weights. A missing `bpm` (a
-    not-yet-enriched candidate) simply zeroes the harmonic term."""
+    fill for `artist_term=0`, itself signed and already capped) scaled by `graph_bonus`; the acoustic
+    term is the signed nearest-centroid content similarity of the track's `features` vector (roadmap
+    #8 — the content fill for candidates whose crowd metadata is empty) scaled by `acoustic_bonus`;
+    harmonic-fit and novelty are non-negative bonuses scaled by their configured weights. A missing
+    `bpm` (a not-yet-enriched candidate) zeroes the harmonic term; a missing `features` (or no
+    acoustic model / bonus 0) zeroes the acoustic term."""
     keys = _unique_norm(tags)
     tag_term = sum(ctx.tag_weights.get(k, 0.0) for k in keys)
     artist_term = ctx.artist_weights.get(_norm(artist), 0.0)
     graph = ctx.neighbor_affinity.get(_norm(artist), 0.0) * ctx.graph_bonus
+    acoustic = (ctx.acoustic.signed_term(features) if ctx.acoustic else 0.0) * ctx.acoustic_bonus
     harmonic = _harmonic_fit(bpm, ctx.bands) * ctx.harmonic_bonus
     novelty = _novelty(keys, ctx) * ctx.novelty_bonus
-    return round(tag_term + artist_term + graph + harmonic + novelty, 4)
+    return round(tag_term + artist_term + graph + acoustic + harmonic + novelty, 4)
 
 
 def _prescore(artist: str, via: str, ctx: ScoringContext) -> float:
@@ -724,14 +865,24 @@ def _novelty(keys: list[str], ctx: ScoringContext) -> float:
     return total
 
 
-def explain(*, tags, artist, profile: dict, neighbourhood: str | None = None) -> str:
+# Above this |acoustic_term| the "sounds like" line is worth showing — below it the content signal
+# is too faint to be an honest human reason (cosine differences near 0 are noise at this data volume).
+_ACOUSTIC_EXPLAIN_EPS = 0.05
+
+
+def explain(
+    *, tags, artist, profile: dict, neighbourhood: str | None = None, acoustic: float | None = None
+) -> str:
     """A short human "why" line for an audition card, from the stored taste profile (no DB/bands).
 
-    Surfaces the dominant interpretable signal — the top matching liked tags and the artist verdict
-    — rather than the exact formula; harmonic/novelty are score-only nuances. When the graph term
-    fired (roadmap #4), `neighbourhood` names the top-contributing liked artist so a cold artist
-    with `artist_term=0` still gets a human reason. Pure and cheap so the API can derive it per row
-    without rebuilding a full `ScoringContext`."""
+    Surfaces the dominant interpretable signals — the top matching liked tags, the artist verdict,
+    the graph neighbourhood, and the acoustic verdict — rather than the exact formula; harmonic/
+    novelty are score-only nuances. When the graph term fired (roadmap #4), `neighbourhood` names the
+    top-contributing liked artist so a cold artist with `artist_term=0` still gets a human reason.
+    When the acoustic term fired (roadmap #8), `acoustic` is its signed value: a clearly-positive one
+    adds "sounds like your likes" (the crate-digger payoff — a reason even when tags AND artist are
+    unknown), a clearly-negative one warns it sounds like disliked tracks. Pure and cheap so the API
+    can derive it per row without rebuilding a full `ScoringContext`."""
     tw, aw = profile.get("tag_weights", {}), profile.get("artist_weights", {})
     matched = sorted(
         ((tw.get(k, 0.0), k) for k in _unique_norm(tags) if tw.get(k, 0.0) > 0),
@@ -747,6 +898,10 @@ def explain(*, tags, artist, profile: dict, neighbourhood: str | None = None) ->
         parts.append(f"⚠ disliked artist {artist}")
     if neighbourhood:
         parts.append(f"in the neighbourhood of {neighbourhood}")
+    if acoustic is not None and acoustic >= _ACOUSTIC_EXPLAIN_EPS:
+        parts.append("sounds like your likes")
+    elif acoustic is not None and acoustic <= -_ACOUSTIC_EXPLAIN_EPS:
+        parts.append("⚠ sounds like disliked tracks")
     if any(tw.get(k, 0.0) < 0 for k in _unique_norm(tags)):
         parts.append("has disliked tags")
     return "; ".join(parts) or "no strong taste signal yet"
@@ -765,12 +920,12 @@ def score_auditions(db: Database, cfg: Config) -> int:
     conn = db.conn()
     pending = [
         "source_kind = 'audition'", "status = 'ready'", "candidate_score IS NULL",
-        "bpm IS NOT NULL", "tags_cleaned = 1", "chars_done = 1",
+        "bpm IS NOT NULL", "tags_cleaned = 1", "chars_done = 1", "features_done = 1",
     ]
     if cfg.lastfm.active:
         pending.append("lastfm_done = 1")
     rows = conn.execute(
-        "SELECT id, artist, bpm, lastfm_tags, subgenre, genre, mood FROM tracks "
+        "SELECT id, artist, bpm, lastfm_tags, subgenre, genre, mood, audio_features FROM tracks "
         "WHERE " + " AND ".join(pending)
     ).fetchall()
     if not rows:
@@ -778,7 +933,8 @@ def score_auditions(db: Database, cfg: Config) -> int:
     ctx = build_scoring_context(conn, cfg)
     for row in rows:
         score = score_candidate(
-            tags=_candidate_tags(row), artist=row["artist"], bpm=row["bpm"], ctx=ctx
+            tags=_candidate_tags(row), artist=row["artist"], bpm=row["bpm"], ctx=ctx,
+            features=_decode(row["audio_features"]),
         )
         conn.execute("UPDATE tracks SET candidate_score = ? WHERE id = ?", (score, row["id"]))
     conn.commit()
