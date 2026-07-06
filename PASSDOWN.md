@@ -7,7 +7,7 @@ the standing contracts/gotchas that still bite, and open deferred work. Compress
 
 ---
 
-## NOW / NEXT — roadmap 1–5+7 SHIPPED (PRs #38–#46); graph verdict in, chip vocab v2 in; next = #6/#8
+## NOW / NEXT — rec-engine roadmap COMPLETE: items 1–8 all shipped-or-decided (PRs #38–#49)
 
 **2026-07-05 was a three-wave build day, all parallel agents in worktrees, one branch+PR each,
 merged same-day** (details in the Release ledger): the **backlog batch** (#34 ListenBrainz / #35
@@ -21,17 +21,28 @@ conflicts were rare and trivially additive (an import line, config blocks, an ev
 waiting on, re-ran the gate, recorded the verdict) and **#46 `chips-v2-tag-targeted`** (the chip
 vocabulary v2 that was "in design discussion" last passdown). `main` `68369f7`, suite **330 pass /
 5 smoke deselected** — this is the current combined figure; the "308" above is the 07-05 snapshot.
-With these two, the rec-engine roadmap's scoring items are all either shipped-or-decided; only
-**#6 (preview telemetry)** and **#8 (acoustic taste vector)** remain, and both are being built in
-parallel right now — after them the roadmap (`~/cadence-rec-engine-roadmap.md`) is exhausted.
+With these two, the rec-engine roadmap's scoring items were all either shipped-or-decided.
+
+**Later on 2026-07-06 the final wave landed: the roadmap is now exhausted.** **#48
+`preview-telemetry`** (roadmap #6) and **#49 `acoustic-taste-vector`** (roadmap #8) merged after
+parallel worktree builds — `main` `62c4f18`, suite **366 pass / 5 smoke deselected**. #49's union
+merge with #48 surfaced one real cross-feature interaction (the new `features_done` scoring gate
+vs. the telemetry test fixtures — fixed in `13e67b1`); everything else was trivially additive.
+Every item in `~/cadence-rec-engine-roadmap.md` (#1–#8) is now shipped, and every scoring term has
+a recorded gate verdict. What remains is operational: deploy + the post-restart follow-ups in NEXT.
 
 **Deploy state:** **#34–#43 are LIVE** (service restarted **2026-07-06 06:50** with code through
-#43; config.toml opted into `[listenbrainz]` + `[monitor]`, both validated). **#45/#46 are merged
-but NOT yet deployed** — the next `sudo systemctl restart cadence` picks them up (code+config only,
-no migration) AND fires the chips-v2 one-shot redistill (see below — **it needs Ollama reachable at
-that restart**). Smoke for that restart: the graph term stays 0 (self-gated) so audition ranks are
-unchanged; a rating still offers the chip vocab (now `too_mellow`/`too_harsh` + the track's own
-tags as `± tag:` chips) and round-trips; `GET /api/discover/metrics` serves.
+#43; config.toml opted into `[listenbrainz]` + `[monitor]`, both validated). **#45/#46/#48/#49 are
+merged but NOT yet deployed** — the next `sudo systemctl restart cadence` picks all four up
+(additive migration for #48/#49 columns runs in `init()`), fires the chips-v2 one-shot redistill
+(see below — **it needs Ollama reachable at that restart**), and starts the worker's
+`audio_features` idle backfill (~3s/track ≈ 13 min per 270 tracks at observed speed; auditions
+can't score until their own vector exists — self-heals as the backfill drains, and the acoustic
+term stays 0 until ≥3 featurized rows per side). Smoke for that restart: the graph term stays 0
+(self-gated) so audition ranks are unchanged at first; a rating still offers the chip vocab (now
+`too_mellow`/`too_harsh` + the track's own tags as `± tag:` chips) and round-trips;
+`GET /api/discover/metrics` serves (now with the `preview` play-through block); after the feature
+backfill covers the rated set, audition scores shift as the acoustic term comes alive.
 
 **The measurement layer is the big shift — every scoring change now has an acceptance gate:**
 - **`eval.py` (#39):** leave-one-out AUC over all rated tracks using the production
@@ -39,7 +50,9 @@ tags as `± tag:` chips) and round-trips; `GET /api/discover/metrics` serves.
   AND ScoringContext AND neighbor affinity). Persists `taste_auc`/`taste_calibration_json` in
   `settings`; recomputed at every profile rebuild; why-panel shows calibrated deciles.
   **Baseline progression, n=270 (68 pos / 202 neg):** #39 established **0.6182** → chip polarity
-  #42 **0.6192** → chips-v2 aliases #46 **0.6283** (a floor — measured before the redistill runs).
+  #42 **0.6192** → chips-v2 aliases #46 **0.6283** (a floor — measured before the redistill runs)
+  → acoustic term #49 **0.6392** (with features backfilled + `acoustic_bonus=0.5`; also reports
+  the new **`auc_tag_poor`** subset figure — 0.5819→**0.6019** at 0.5).
   Validate on a **/tmp copy** of the live DB — never write `var/cadence.db`.
 - **`outcomes.py` (#38):** append-only `audition_outcomes` ledger (kept/rejected/deleted, score
   snapshotted BEFORE promotion NULLs it, provenance). `GET /api/discover/metrics` + "Discovery
@@ -58,6 +71,14 @@ Root cause holds at this data volume: positive and negative neighbourhoods overl
 for the signed affinity to separate. **This is a decided negative, not a pending unlock** — the
 infrastructure (fetch pass + self-gate) merged so a *future, higher-volume* re-test is a one-line
 `graph_bonus` flip, but nothing to act on today (see Deferred).
+**Acoustic taste vector (#49) PASSED — the first *new term* to clear the gate ON.** Sweep on the
+live DB with all 269 reachable rated rows featurized offline: overall AUC 0.6283→**0.6392** and
+tag-poor-subset (n=56, ≤1 lastfm tag — the exact population the term exists for)
+0.5819→**0.6019**, on a broad 0.5–0.75 plateau (0.6403 peak @ 0.65). **Shipped ON at
+`[discovery].acoustic_bonus=0.5`** — the tag-poor peak and the LOW end of the plateau, same
+restraint as chip_weight's 1.0-not-3.0 call. Preview telemetry (#48) has no gate verdict by
+design: its implicit term ships **OFF** (`implicit_bonus=0.0`, opt-in) until real play/skip data
+accrues — re-run the gate on a live-DB copy before ever raising it.
 
 **Also shipped in the wave (quick recall):** `feedback_at` column + 180d half-life decay
 (floor 0.25×; legacy undated ratings sit at the floor; fixed `_gather_rated`'s id-order-as-recency
@@ -66,22 +87,22 @@ delete, AND new `POST /api/discover/verdict-batch` endpoints; batch bumps `ratin
 ONCE (#43). Triage list mode with keyboard + bulk drop-below-score / kill-this-seed (#43).
 `taste.REASON_CHIPS` polarity map, JS↔Python consistency-tested (#42).
 
-**▶ NEXT (open, in rough order):** (a) **fire the chips-v2 redistill** — the next restart deploys
-#46 and runs the one-shot pass, but the re-distillation itself only happens as the worker's
-characterize idle tier drains, and **it needs Ollama reachable** (a keyless/offline restart resets
-`chars_done` but leaves the re-emit pending); re-measure the AUC once it completes (0.6283 is the
-alias-only floor). (b) roadmap **#6** preview play/skip telemetry (reserved `play_count` column);
-(c) roadmap **#8** librosa acoustic taste vector (the L-sized one — nearest-centroid over
-MFCC/chroma features, sound at small n) — **#6 and #8 are being built in parallel right now**;
-(d) the smaller deferred items below. Graph-term unlock and chip vocab v2 have both **shipped and
-been decided** — they are no longer NEXT (graph verdict above; chips-v2 in the ledger). Rejected-for-now
-list unchanged (LLM reranker, explore/exploit tuning, label mining, duels, auto-tuned weights —
-gated on ledger evidence).
+**▶ NEXT (open, in rough order):** (a) **the deploy restart** — one `sudo systemctl restart
+cadence` (with Ollama up) takes #45–#49 live, fires the chips-v2 redistill, and starts the
+`audio_features` backfill; (b) **re-measure AUC after both post-restart passes drain** (0.6283 is
+the alias-only chips floor; 0.6392 assumed a fully-featurized rated set — confirm the live worker
+backfill reproduces it, and watch `auc_tag_poor` in the eval blob); (c) once real play/skip data
+accrues, **evaluate raising `implicit_bonus`** off 0 against the gate; (d) surface `auc_tag_poor`
+in the Settings eval panel (stored but not rendered); (e) the smaller deferred items below. The
+roadmap itself is **done** — every item shipped or verdict-recorded. Rejected-for-now list
+unchanged (LLM reranker, explore/exploit tuning, label mining, duels, auto-tuned weights — gated
+on ledger evidence).
 
 **How the scorer works** (`discover.py`, for when you extend it):
 `score = Σ tag_weight(candidate tags) + artist_weight(artist) + graph_bonus·neighbour-affinity
-+ harmonic-fit + novelty`, written to the **`candidate_score`** column (R1-reserved — no
-migration). The taste terms are signed, so "− disliked" is just the profile's negative weights (no
++ acoustic_bonus·nearest-centroid (#49, ON at 0.5) + harmonic-fit + novelty
++ implicit_bonus·play/skip (#48, OFF)`, written to the **`candidate_score`** column (R1-reserved —
+no migration). The taste terms are signed, so "− disliked" is just the profile's negative weights (no
 separate term); chip tokens (#42, and #46's tag-targeted `tag:±` chips) live inside `tag_weights`;
 profile weights carry the `feedback_at` half-life decay (#40); the graph term (#41/#45) is
 weight-0 AND self-gated (`build_neighbor_affinity` returns an empty map until ≥
@@ -93,7 +114,7 @@ and `score_candidate(*, tags, artist, bpm, ctx)` is the pure, testable core. **A
 must beat (or hold) the eval.py LOO gate — see NOW/NEXT for the baseline.**
 - *Sequencing:* a candidate has no `bpm`/tags until enriched, so the full score is a **post-
   enrichment worker idle pass** (`discover.score_auditions`, gated on bpm+tags_cleaned+chars_done
-  [+lastfm_done when keyed]; `candidate_score IS NULL` is the done-flag). Harmonic-fit reuses R5's
+  +features_done [+lastfm_done when keyed]; `candidate_score IS NULL` is the done-flag). Harmonic-fit reuses R5's
   `_HARMONIC_FACTORS` against the user's dominant tempo bands (busiest band = weight 1.0).
 - *Rescore on taste change:* the worker nulls all audition scores after a profile rebuild
   (`discover.clear_audition_scores`) so the next idle pass re-ranks against the fresh profile.
@@ -110,8 +131,9 @@ the "52 ratings" figure in the roadmap doc is stale; the rated set grew ~5× dur
 test-drive, so scoring changes have real signal to be judged against. 106 rated tracks carry
 free-text notes (a rich, under-mined vein — see chip vocab v2 in Deferred).
 
-**Deploy status:** live service runs **#43**-era code (restarted 2026-07-06 06:50) — **#45/#46 await
-the next restart** (which also fires the chips-v2 redistill; needs Ollama), see NOW/NEXT. (Reminder
+**Deploy status:** live service runs **#43**-era code (restarted 2026-07-06 06:50) — **#45/#46/#48/#49
+await the next restart** (which also fires the chips-v2 redistill — needs Ollama — and the
+`audio_features` backfill), see NOW/NEXT. (Reminder
 for static-asset changes: the §6 `no-cache` middleware
 forces browser revalidation, so a hard-refresh shouldn't be needed if the UI looks stale — check
 that middleware first.)
@@ -288,6 +310,27 @@ that middleware first.)
 ---
 
 ## Release ledger (newest first — full detail in git / Cadence.md)
+
+- **Roadmap final wave: preview telemetry + acoustic taste vector (gate PASSED, ON at 0.5).**
+  `PR #48` (`preview-telemetry`, `5f862ec`) + `PR #49` (`acoustic-taste-vector`, `68bc2d6`), merged
+  2026-07-06, `main` `62c4f18`, suite **366**; docs `PR #47` same day. #48 (roadmap #6): additive
+  `skip_count`/`listen_ms` columns (reserved `play_count` becomes the play-through counter);
+  fire-and-forget `POST /api/tracks/{id}/play` beacon (`navigator.sendBeacon` from both audition
+  players on ended/switch/tab-away, NOT pause; server classifies play-through vs early skip against
+  `[discovery].implicit_dwell_sec=20`; NEVER bumps `updated_at`, test-asserted); why-panel dwell
+  line; per-provenance play-through rate in `GET /api/discover/metrics` beside keep-rate;
+  `telemetry.implicit_term` = shrunk (plays−skips)/(plays+skips) under `[discovery].implicit_bonus`
+  — **ships OFF (0.0), opt-in**, separable from taste weights. #49 (roadmap #8): 33-float librosa
+  vector (13 MFCC + 7 spectral-contrast + 12 chroma + tempo means; RMS-normalized waveform; lazy
+  imports per the librosa gotcha) in additive `audio_features`+`features_done`; worker idle
+  backfill; `build_acoustic_model` z-scores dims over the rated set, clamps centroids ±2.5σ/dim,
+  two-sided gate ≥3 featurized rows per side; `acoustic_term = cos(vec,liked)−cos(vec,disliked)`;
+  `score_auditions` gate adds `features_done=1`; eval reports **`auc_tag_poor`** (≤1 lastfm tag)
+  with the model built leakage-safe from LOO-others only. **Gate (live-DB copy, 269/270 rated rows
+  featurized offline): overall 0.6283→0.6392, tag-poor 0.5819→0.6019 @ 0.5 (plateau 0.5–0.75) —
+  shipped ON, `[discovery].acoustic_bonus=0.5`.** Merge note: #49×#48 union surfaced the
+  `features_done`-gate-vs-telemetry-fixture interaction (`13e67b1`) — when two branches both extend
+  `score_auditions`, re-run the OTHER branch's tests after the union.
 
 - **Graph-affinity unlock (verdict: STAYS OFF) + chip vocab v2.** `PR #45` (`graph-affinity-unlock`,
   `27edae0`) + `PR #46` (`chips-v2-tag-targeted`, `4917543`), merged 2026-07-06, `main` `68369f7`,
