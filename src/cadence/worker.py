@@ -47,9 +47,40 @@ log = logging.getLogger("cadence.worker")
 
 _POLL_INTERVAL_S = 5.0  # fallback wakeup if a notify() is ever missed
 
+# One-shot, settings-gated: re-distill the 106 rated tracks whose prose notes were distilled under
+# the pre-v2 freeform chip regime, so they benefit from the canonical-vocabulary + tag-targeted
+# distillation prompt (chip-vocab-v2). Fires once (key absent), then never again.
+CHIPS_V2_REDISTILL_KEY = "chips_v2_redistilled"
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def redistill_notes_for_chips_v2(db: Database) -> int:
+    """One-shot at startup: mark rated+noted tracks for re-characterization under the v2 prompt.
+
+    Idempotent + settings-gated (the same pattern as other one-time passes): if `chips_v2_redistilled`
+    is already set, this is a no-op and returns 0. Otherwise it resets ``chars_done = 0`` for every
+    RATED (🔥/👍/👎) track carrying a non-empty note, and stamps the key so a later restart never
+    re-fires. The worker's existing characterize idle pass then re-distills those notes against the v2
+    canonical/tag-targeted prompt using the real LAN Ollama — no new write path, the worker owns
+    enrichment, and `_merge_reason_tags` UNIONS the fresh chips with any user-tapped ones (never
+    clobbers them). Only `chars_done` is touched here (not `updated_at`); the subsequent worker pass
+    bumps `updated_at` exactly as an ordinary note-edit re-distill already does. Returns the row count.
+    """
+    conn = db.conn()
+    if get_setting(conn, CHIPS_V2_REDISTILL_KEY) is not None:
+        return 0
+    cur = conn.execute(
+        "UPDATE tracks SET chars_done = 0 "
+        "WHERE feedback IN (-1, 1, 2) AND notes IS NOT NULL AND TRIM(notes) != ''"
+    )
+    n = cur.rowcount
+    set_setting(conn, CHIPS_V2_REDISTILL_KEY, _utc_now_iso())
+    conn.commit()
+    log.info("chips-v2 one-shot: reset chars_done for %d rated+noted track(s) to re-distill", n)
+    return n
 
 
 class Worker:

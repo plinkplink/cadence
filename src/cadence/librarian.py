@@ -88,8 +88,16 @@ _CHARACTERIZE_SYSTEM = (
     '"genre" (broad family, e.g. "electronic", or null), '
     '"subgenre" (specific style, e.g. "drum and bass", "industrial techno", or null), '
     '"mood" (one or two words, e.g. "dark, driving", or null), and '
-    '"reason_tags" (array of short snake_case chips DISTILLED FROM THE LISTENER NOTES ONLY — '
-    'e.g. "great_highs", "too_repetitive", "buildup_too_long"; [] if no notes are given). '
+    '"reason_tags" (array of short chips DISTILLED FROM THE LISTENER NOTES ONLY; '
+    "[] if no notes are given). "
+    "For reason_tags, PREFER these canonical chips whenever one fits the note's meaning: "
+    "too_repetitive, too_poppy, too_mellow (too calm / low-energy / not enough drive), "
+    "too_harsh (too aggressive / abrasive), buildup_too_long, great_highs, not_for_running. "
+    'When the note clearly criticises or praises ONE specific named tag or genre of the track, '
+    'emit a tag-targeted chip instead: "tag:-<tag>" if the note dislikes that tag (e.g. a note '
+    'complaining it sounds like a film score → "tag:-soundtrack") or "tag:+<tag>" if the note wants '
+    'more of it (e.g. "tag:+neurofunk"); use the tag name verbatim from the note, lowercased. '
+    "If nothing above fits, you may use a short freeform snake_case tag. "
     "Use null/[] when genuinely unknown — never guess. Do not invent reason_tags from the title."
 )
 

@@ -81,6 +81,21 @@ def test_loo_profile_still_credits_shared_tags(cfg):
     assert all(s > 0 for _, s in scored)
 
 
+def test_loo_tag_targeted_chip_generalizes_without_self_leak(cfg):
+    # chip-vocab-v2 leakage guard. A's tag-targeted chip `tag:-beta` folds a NEGATIVE weight on the
+    # `beta` token. Under honest LOO:
+    #   - holding out B (subgenre `beta`): the profile is built from A, whose chip drags `beta`
+    #     negative, so B scores below zero — the chip legitimately GENERALIZES across tracks (it's
+    #     matchable by construction), which is the whole point.
+    #   - holding out A: A is scored by its own candidate tags (`alpha`) against B's profile (`beta`),
+    #     never by its own reason_tags — so its chip can't score itself. `alpha` isn't in B → 0.
+    rows = [_row(1, artist="a", subgenre="alpha", reason_tags=["tag:-beta"]),
+            _row(2, artist="b", subgenre="beta")]
+    scored = backtest.score_loo(rows, cfg)
+    assert scored[0][1] == 0.0     # A: own chip excluded, alpha absent from B's profile → no leak
+    assert scored[1][1] < 0.0      # B: A's tag:-beta chip generalizes onto it
+
+
 def test_loo_context_bands_exclude_held_out_bpm(cfg):
     # A held-out row's own BPM must not seed the dominant-band context that scores it. With a single
     # liked track, the LOO "others" set is empty → no bands → its harmonic term is zero.

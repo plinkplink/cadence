@@ -264,18 +264,18 @@ def test_chip_weight_zero_disables_chip_term():
 
 
 def test_unknown_and_empty_chips_ignored_gracefully():
-    # Free-form LLM-distilled reason_tags outside the fixed vocab, plus a chip with no crowd-tag
-    # counterpart (wrong_energy → no token), plus a degenerate empty list — none crash, none leak a
-    # bogus token into the profile.
+    # Free-form LLM-distilled reason_tags outside the fixed vocab, plus a canonical chip with no
+    # crowd-tag counterpart (not_for_running → no token), plus a degenerate empty list — none crash,
+    # none leak a bogus token into the profile.
     rows = [
-        _row(1, subgenre="techno", reason_tags=["not_a_real_chip", "wrong_energy", "banal"]),
+        _row(1, subgenre="techno", reason_tags=["not_a_real_chip", "not_for_running", "banal"]),
         _row(2, subgenre="dnb", reason_tags=[]),
         _row(-1, subgenre="pop"),  # reason_tags = None
     ]
     prof = taste._deterministic_profile(rows, halflife_days=0)
     assert "not_a_real_chip" not in prof.tag_weights
     assert "banal" not in prof.tag_weights
-    assert "energy" not in prof.tag_weights                # wrong_energy carries no matchable token
+    assert "running" not in prof.tag_weights               # not_for_running carries no matchable token
     assert prof.tag_weights["techno"] > 0 and prof.tag_weights["dnb"] > 0
 
 
@@ -283,8 +283,95 @@ def test_chip_signal_expands_polarity_and_tokens():
     # Unit of the map itself: known chip → (token, polarity) pairs; unknown → nothing.
     assert taste._chip_signal(_row(1, reason_tags=["too_poppy"])) == [("pop", -1), ("poppy", -1)]
     assert taste._chip_signal(_row(1, reason_tags=["great_highs"])) == [("highs", 1)]
-    assert taste._chip_signal(_row(1, reason_tags=["wrong_energy"])) == []   # no token
+    assert taste._chip_signal(_row(1, reason_tags=["not_for_running"])) == []   # canonical, no token
     assert taste._chip_signal(_row(1, reason_tags=["nonsense"])) == []
+
+
+# ---- chip-vocab-v2: split, legacy canonicalization, tag-targeted -------------
+
+
+def test_wrong_energy_split_into_too_mellow_tokens():
+    # The v2 split: `too_mellow` now carries the low-energy tokens the old tokenless `wrong_energy`
+    # never did — a 👍 that only complained it was too mellow still down-weights chill/ambient/etc.
+    assert taste._chip_signal(_row(1, reason_tags=["too_mellow"])) == [
+        ("chill", -1), ("ambient", -1), ("downtempo", -1), ("calm", -1)
+    ]
+    assert taste._chip_signal(_row(1, reason_tags=["too_harsh"])) == [
+        ("harsh", -1), ("abrasive", -1), ("noise", -1)
+    ]
+    rows = [_row(1, subgenre="techno", reason_tags=["too_mellow"])]
+    prof = taste._deterministic_profile(rows, halflife_days=0)
+    assert prof.tag_weights["chill"] < 0 and prof.tag_weights["downtempo"] < 0
+
+
+def test_legacy_chip_names_resolve_to_canonical():
+    # History must not go dark: the old `wrong_energy` UI chip and the LLM's invented synonyms
+    # (too_calm/sleepy/…) resolve to `too_mellow`, and not_good_for_running → not_for_running.
+    assert taste._resolve_chip("wrong_energy") == taste.REASON_CHIPS["too_mellow"]
+    assert taste._resolve_chip("too_calm") == taste.REASON_CHIPS["too_mellow"]
+    assert taste._resolve_chip("sleepy") == taste.REASON_CHIPS["too_mellow"]
+    assert taste._resolve_chip("not_good_for_running") == taste.REASON_CHIPS["not_for_running"]
+    # A legacy name folds real tokens now (it used to be a tokenless no-op).
+    assert taste._chip_signal(_row(-1, reason_tags=["wrong_energy"]))[0] == ("chill", -1)
+
+
+def test_legacy_names_not_in_ui_vocab():
+    # Legacy aliases resolve at read time but must NEVER appear in the UI vocab (the JS↔Python
+    # consistency check compares against REASON_CHIPS keys only).
+    for legacy in (*taste._LEGACY_CHIPS, *taste._LEGACY_TOKEN_CHIPS):
+        assert legacy not in taste.REASON_CHIPS
+
+
+def test_legacy_no_soundtracks_folds_soundtrack_token():
+    # The historical `no_soundtracks` chip (pre-tag-targeted) still down-weights the `soundtrack`
+    # crowd tag it named — the go-forward form is `tag:-soundtrack`.
+    assert taste._chip_signal(_row(-1, reason_tags=["no_soundtracks"])) == [("soundtrack", -1)]
+    rows = [_row(-1, subgenre="pop", reason_tags=["no_soundtracks"])]
+    prof = taste._deterministic_profile(rows, halflife_days=0)
+    assert prof.tag_weights["soundtrack"] < 0
+
+
+def test_tag_targeted_parse():
+    # The ``tag:±<tag>`` grammar → (normalized token, sign); spaces preserved, casefolded.
+    assert taste._parse_tag_targeted("tag:-soundtrack") == ("soundtrack", -1)
+    assert taste._parse_tag_targeted("tag:+neurofunk") == ("neurofunk", 1)
+    assert taste._parse_tag_targeted("tag:-Drum And Bass") == ("drum and bass", -1)
+    # Not tag-targeted → None (a named chip, a bare word, malformed prefixes).
+    assert taste._parse_tag_targeted("too_mellow") is None
+    assert taste._parse_tag_targeted("tag:") is None
+    assert taste._parse_tag_targeted("tag:soundtrack") is None   # no sign
+    assert taste._parse_tag_targeted("tag:+") is None            # empty tag
+
+
+def test_tag_targeted_folds_signed_weight_on_specific_token():
+    # A `tag:-soundtrack` folds a NEGATIVE weight on exactly the `soundtrack` token — matchable by
+    # construction against a candidate that carries `soundtrack`.
+    assert taste._chip_signal(_row(-1, reason_tags=["tag:-soundtrack"])) == [("soundtrack", -1)]
+    assert taste._chip_signal(_row(1, reason_tags=["tag:+neurofunk"])) == [("neurofunk", 1)]
+
+
+def test_tag_targeted_sign_dominates_rating_sign():
+    # #42 polarity semantics: a −tag on a LOVED (🔥) track STILL down-weights that tag; the chip sign
+    # dominates the rating sign (a rating-sign multiply would perversely lift it). The targeted tag
+    # isn't among the track's positive tags, so its only contribution is the negative chip.
+    rows = [_row(2, subgenre="dnb", reason_tags=["tag:-soundtrack"])]
+    prof = taste._deterministic_profile(rows, halflife_days=0)
+    assert prof.tag_weights["dnb"] > 0            # the loved track lifts its genre
+    assert prof.tag_weights["soundtrack"] < 0     # but the targeted tag is pushed down despite the 🔥
+
+
+def test_tag_targeted_plus_on_disliked_track_upweights_token():
+    # The mirror: a +tag on a 👎 track lifts that specific tag (praising one facet of a rejected track).
+    rows = [_row(-1, subgenre="pop", reason_tags=["tag:+bassline"])]
+    prof = taste._deterministic_profile(rows, halflife_days=0)
+    assert prof.tag_weights["pop"] < 0
+    assert prof.tag_weights["bassline"] > 0
+
+
+def test_tag_targeted_respects_chip_weight_zero():
+    rows = [_row(-1, subgenre="pop", reason_tags=["tag:-soundtrack"])]
+    prof = taste._deterministic_profile(rows, halflife_days=0, chip_weight=0.0)
+    assert "soundtrack" not in prof.tag_weights   # chip term (incl. tag-targeted) disabled
 
 
 # ---- counter ----------------------------------------------------------------
