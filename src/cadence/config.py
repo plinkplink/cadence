@@ -356,7 +356,7 @@ def from_dict(data: dict) -> Config:
             novelty_bonus=float(disc.get("novelty_bonus", 0.5)),
             graph_bonus=float(disc.get("graph_bonus", 0.0)),
             graph_min_disliked_seeds=int(disc.get("graph_min_disliked_seeds", 10)),
-            acoustic_bonus=float(disc.get("acoustic_bonus", 0.0)),
+            acoustic_bonus=float(disc.get("acoustic_bonus", 0.5)),
             score_floor=float(disc.get("score_floor", 0.0)),
             implicit_bonus=float(disc.get("implicit_bonus", 0.0)),
             implicit_dwell_sec=float(disc.get("implicit_dwell_sec", 20.0)),
