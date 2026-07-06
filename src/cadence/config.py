@@ -134,6 +134,7 @@ class Discovery:
     refill_batch: int           # max candidates enqueued per refill (bounds a run, across all sources)
     ytsearch_count: int         # yt-dlp ytsearchN fan when resolving a candidate to a video
     cache_ttl_days: int         # freshness window for the similar-artist cache
+    disliked_seed_batch: int    # max 👎-artist similar-lists fetched per idle cycle (0 disables the pass)
     cooldown_sec: float         # min seconds between worker auto-refills (dry-run backstop)
     blocklist: tuple[str, ...]  # artist names to never audition (the mainstream guard seed)
     tag_seeding: bool           # enable the tag source (top tracks of liked sub-genre tags)
@@ -148,6 +149,7 @@ class Discovery:
     harmonic_bonus: float       # weight of the BPM harmonic-fit term (fits a dominant tempo band)
     novelty_bonus: float        # weight of the novelty term (rewards liked-but-rare tags)
     graph_bonus: float          # weight of the Last.fm graph-affinity term (roadmap #4; 0 disables)
+    graph_min_disliked_seeds: int  # self-gate: graph term stays 0 until this many 👎 seeds are cached
     score_floor: float          # drop a candidate before download if its provisional score is below this
 
 
@@ -332,6 +334,7 @@ def from_dict(data: dict) -> Config:
             refill_batch=int(disc.get("refill_batch", 15)),
             ytsearch_count=int(disc.get("ytsearch_count", 3)),
             cache_ttl_days=int(disc.get("cache_ttl_days", 7)),
+            disliked_seed_batch=int(disc.get("disliked_seed_batch", 5)),
             cooldown_sec=float(disc.get("cooldown_sec", 1800)),
             blocklist=tuple(str(a).strip() for a in disc.get("blocklist", []) if str(a).strip()),
             tag_seeding=bool(disc.get("tag_seeding", True)),
@@ -345,6 +348,7 @@ def from_dict(data: dict) -> Config:
             harmonic_bonus=float(disc.get("harmonic_bonus", 1.0)),
             novelty_bonus=float(disc.get("novelty_bonus", 0.5)),
             graph_bonus=float(disc.get("graph_bonus", 0.0)),
+            graph_min_disliked_seeds=int(disc.get("graph_min_disliked_seeds", 10)),
             score_floor=float(disc.get("score_floor", 0.0)),
         ),
         monitor=Monitor(

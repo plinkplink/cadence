@@ -155,6 +155,8 @@ class Worker:
             return True
         if self._maybe_check_playlists():
             return True
+        if self._maybe_fetch_disliked_similar():
+            return True
         return self._maybe_refill_auditions()
 
     def _maybe_refresh_taste_profile(self) -> bool:
@@ -221,6 +223,24 @@ class Worker:
             log.exception("audition auto-refill failed")
             return False
         return result.enqueued > 0
+
+    def _maybe_fetch_disliked_similar(self) -> bool:
+        """Seed disliked artists' similar lists into the cache — the graph-affinity unlock (idle tier).
+
+        Populates the *negative* side of `build_neighbor_affinity` so the graph term can clear its
+        self-gate. Idle-tier only (never time-critical) and gated on discovery being on with Last.fm
+        reachable — a keyless install has nothing to fetch. `discover.fetch_disliked_similar` bounds
+        itself to `[discovery].disliked_seed_batch` calls per pass (0 disables), so coverage drips in
+        over successive idle cycles without starving the queue (downloads are re-checked first every
+        loop) or hammering Last.fm. Best-effort: a failure must never kill the worker. Returns True
+        iff it fetched at least one list (so the loop comes back around for the next batch)."""
+        if not (self.cfg.discovery.enabled and self.cfg.lastfm.active):
+            return False
+        try:
+            return discover.fetch_disliked_similar(self.db, self.cfg) > 0
+        except Exception:  # best-effort — a failure must never kill the worker
+            log.exception("disliked-seed similar fetch failed")
+            return False
 
     def _maybe_check_playlists(self) -> bool:
         """Diff enabled monitored playlists against the archive and enqueue the delta (Phase 4).

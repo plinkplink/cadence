@@ -77,7 +77,11 @@ def _loo_context(
     (`library_counts`) from the tags in `others`. The roadmap #4 graph affinity is likewise built
     from the *others* profile weights against the (static) `similar_cache` — since the held-out row's
     artist only carries a non-zero weight when `others` also rates it, its own rating can never
-    contribute to the affinity map that scores it. Everything else (the bonus weights) is config.
+    contribute to the affinity map that scores it. This holds for the *negative* side too (the
+    graph-affinity unlock): a held-out 👎 whose artist no other row downvotes carries no negative
+    weight in the `others` profile, so its cached similar list neither pushes candidates down nor
+    counts toward the disliked-seed self-gate for that fold. Everything else (the bonus weights) is
+    config.
 
     The floor is built with the *same* recency decay production uses (`[discovery].taste_halflife_days`
     over `feedback_at`), so the harness grades what the live scorer actually computes rather than an
@@ -101,7 +105,8 @@ def _loo_context(
         bands=discover.dominant_bands_from_bpms(liked_bpms, cfg),
         library_counts=counts,
         neighbor_affinity=discover.build_neighbor_affinity(
-            similar_cache or {}, profile.artist_weights
+            similar_cache or {}, profile.artist_weights,
+            min_disliked_seeds=cfg.discovery.graph_min_disliked_seeds,
         ),
         harmonic_bonus=cfg.discovery.harmonic_bonus,
         novelty_bonus=cfg.discovery.novelty_bonus,

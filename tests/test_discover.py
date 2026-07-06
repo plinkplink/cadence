@@ -417,3 +417,104 @@ def test_count_unrated_auditions(db, cfg):
     _add(db, youtube_id="aud00000004", source_kind="audition", status="error", feedback=None)  # dead
     _add(db, youtube_id="man00000001", source_kind="manual", status="ready", feedback=None)   # not audition
     assert discover.count_unrated_auditions(db) == 2
+
+
+# --- graph-affinity unlock: disliked-seed similar-cache population --------------
+
+
+def _cache(db):
+    """The similar cache as {artist: fetched_at} for asserting what got written."""
+    return {
+        r["artist"]: r["fetched_at"]
+        for r in db.conn().execute("SELECT artist, fetched_at FROM lastfm_similar_cache")
+    }
+
+
+def _similar_mixed(mapping):
+    """Like `_similar` but `mapping[artist] is None` means a transient failure (returns None)."""
+    def similar(artist, cfg):
+        similar.calls.append(artist)
+        if artist in mapping and mapping[artist] is None:
+            return None
+        return list(mapping.get(artist, []))
+    similar.calls = []
+    return similar
+
+
+def test_disliked_seed_fetch_populates_cache_cache_only(db, cfg):
+    # Downvoted artists get their similar lists cached — but they are NOT added as candidate seeds.
+    _add(db, youtube_id="dis00000001", artist="Popstar", feedback=-1)
+    _add(db, youtube_id="dis00000002", artist="Radiopop", feedback=-1)
+    sim = _similar({"Popstar": ["Clone A"], "Radiopop": ["Clone B"]})
+    n = discover.fetch_disliked_similar(db, _active(cfg, disliked_seed_batch=10), similar=sim)
+    assert n == 2
+    assert set(_cache(db)) == {"popstar", "radiopop"}          # both cached (normalized keys)
+    # Cache-only: a disliked artist must never become a candidate-expansion seed.
+    liked_keys = {discover._norm(a) for a in discover._liked_artists(db.conn())}
+    assert "popstar" not in liked_keys and "radiopop" not in liked_keys
+
+
+def test_disliked_seed_fetch_is_bounded_per_cycle(db, cfg):
+    for i in range(5):
+        _add(db, youtube_id=f"dis0000000{i}", artist=f"Bad{i}", feedback=-1)
+    sim = _similar({f"Bad{i}": ["X"] for i in range(5)})
+    n = discover.fetch_disliked_similar(db, _active(cfg, disliked_seed_batch=2), similar=sim)
+    assert n == 2 and len(sim.calls) == 2      # stopped at the per-cycle bound
+    assert len(_cache(db)) == 2
+    # The next cycle picks up where it left off (idempotent, drains the rest over cycles).
+    n2 = discover.fetch_disliked_similar(db, _active(cfg, disliked_seed_batch=2), similar=sim)
+    assert n2 == 2 and len(_cache(db)) == 4
+
+
+def test_disliked_seed_fetch_empty_vs_failed(db, cfg):
+    # Empty list = terminal (cache a real empty, settles); None = transient failure (never cached).
+    _add(db, youtube_id="dis00000001", artist="Niche", feedback=-1)     # real empty
+    _add(db, youtube_id="dis00000002", artist="Flaky", feedback=-1)     # transient None
+    sim = _similar_mixed({"Niche": [], "Flaky": None})
+    n = discover.fetch_disliked_similar(db, _active(cfg, disliked_seed_batch=10), similar=sim)
+    assert n == 1                                  # only the completed (empty) query counted
+    cache = _cache(db)
+    assert "niche" in cache                         # empty is terminal → cached (won't re-fetch)
+    assert "flaky" not in cache                     # failure never poisons the cache
+
+
+def test_disliked_seed_fetch_respects_ttl(db, cfg):
+    _add(db, youtube_id="dis00000001", artist="Popstar", feedback=-1)
+    db.conn().execute(
+        "INSERT INTO lastfm_similar_cache (artist, similar, fetched_at) VALUES (?, ?, ?)",
+        ("popstar", '["Fresh"]', discover._now_iso()),
+    )
+    db.conn().commit()
+    sim = _similar({"Popstar": ["New"]})
+    n = discover.fetch_disliked_similar(db, _active(cfg, disliked_seed_batch=10, cache_ttl_days=7), similar=sim)
+    assert n == 0 and sim.calls == []              # fresh within TTL → skipped, no API call
+
+
+def test_disliked_seed_fetch_config_gated(db, cfg):
+    _add(db, youtube_id="dis00000001", artist="Popstar", feedback=-1)
+    sim = _similar({"Popstar": ["X"]})
+    # batch=0 disables the pass entirely.
+    assert discover.fetch_disliked_similar(db, _active(cfg, disliked_seed_batch=0), similar=sim) == 0
+    assert sim.calls == []
+    # keyless install (lastfm inactive) also no-ops even with a batch configured.
+    keyless = dataclasses.replace(cfg, lastfm=dataclasses.replace(cfg.lastfm, api_key="", enabled=False))
+    keyless = dataclasses.replace(keyless, discovery=dataclasses.replace(keyless.discovery, enabled=True, disliked_seed_batch=5))
+    assert discover.fetch_disliked_similar(db, keyless, similar=sim) == 0
+    assert sim.calls == []
+
+
+def test_refill_similar_source_still_liked_only(db, cfg):
+    # The unlock must not turn disliked artists into candidate sources: a 👎 artist that happens to be
+    # cached is never expanded by the refill (only liked seeds drive `_similar_candidates`).
+    _add(db, youtube_id="lik00000001", artist="Noisia", feedback=2)
+    _add(db, youtube_id="dis00000001", artist="Popstar", feedback=-1)
+    db.conn().execute(
+        "INSERT INTO lastfm_similar_cache (artist, similar, fetched_at) VALUES (?, ?, ?)",
+        ("popstar", '["ShouldNeverAudition"]', discover._now_iso()),
+    )
+    db.conn().commit()
+    sim = _similar({"Noisia": ["Phace"]})
+    discover.refill_auditions(db, _active(cfg), similar=sim, top_tracks=_top_tracks(), resolve=_resolve())
+    assert sim.calls == ["Noisia"]                  # only the liked seed was expanded
+    arts = {r["artist"] for r in _auditions(db)}
+    assert "ShouldNeverAudition" not in arts        # the disliked neighbourhood never auditioned

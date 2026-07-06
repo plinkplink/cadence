@@ -270,13 +270,86 @@ def count_unrated_auditions(db: Database) -> int:
 
 
 def _liked_artists(conn) -> list[str]:
-    """Distinct cleaned artists from up/banger-rated tracks, 🔥 (feedback=2) first."""
+    """Distinct cleaned artists from up/banger-rated tracks, 🔥 (feedback=2) first.
+
+    The **only** source of similar-artist candidate expansion seeds (`_similar_candidates` /
+    `_lb_artist_candidates` draw from this). Disliked artists are deliberately absent — their
+    similar lists are cached for the *affinity map* (`fetch_disliked_similar`) but must never
+    surface as auditions, so this liked-only query is what keeps the two roles separate."""
     rows = conn.execute(
         "SELECT artist, MAX(feedback) AS best FROM tracks "
         "WHERE feedback IN (1, 2) AND artist IS NOT NULL AND TRIM(artist) != '' "
         "GROUP BY artist ORDER BY best DESC, artist COLLATE NOCASE"
     ).fetchall()
     return [r["artist"] for r in rows]
+
+
+def _disliked_artists(conn) -> list[str]:
+    """Distinct cleaned artists from 👎-rated tracks — seeds for the affinity map's *negative* side.
+
+    These feed `fetch_disliked_similar` (their similar lists are cached so `build_neighbor_affinity`
+    can push a candidate *down* for sitting near a disliked artist). They are **not** returned by
+    `_liked_artists`, so they can never become candidate-expansion seeds — a disliked artist's
+    neighbourhood informs ranking but is never auditioned."""
+    rows = conn.execute(
+        "SELECT artist FROM tracks "
+        "WHERE feedback = -1 AND artist IS NOT NULL AND TRIM(artist) != '' "
+        "GROUP BY artist ORDER BY artist COLLATE NOCASE"
+    ).fetchall()
+    return [r["artist"] for r in rows]
+
+
+def fetch_disliked_similar(
+    db: Database, cfg: Config, *, similar=lastfm.similar_artists
+) -> int:
+    """Populate `lastfm_similar_cache` with the similar lists of distinct 👎 artists (idle pass).
+
+    The graph-affinity unlock: the cache historically held only *liked* seeds' neighbourhoods, so
+    the negative side of `build_neighbor_affinity` was empty and the term self-gated to 0. This pass
+    seeds the disliked side. It shares every rule with `_cached_similar`:
+
+      * **TTL** — a seed already cached fresh (within `cache_ttl_days`) is skipped.
+      * **Empty-vs-failed** — a completed query (even an empty list) is cached with a fresh
+        timestamp (terminal — a niche artist with no similars settles, never re-fetched each cycle);
+        a transient failure (`similar` returns `None`) is NOT cached, so it retries on a later pass
+        and never poisons the map with a fake empty.
+
+    **Bounded per idle cycle** by `[discovery].disliked_seed_batch` (0 disables the pass) so it
+    never monopolises the worker or hammers Last.fm — it drips coverage in over successive idle
+    cycles. These seeds are *cache-only*: they never enter `_liked_artists`, so they never become
+    audition candidates. Returns the number of seeds fetched this pass (0 when caught up)."""
+    batch = cfg.discovery.disliked_seed_batch
+    if batch <= 0 or not cfg.lastfm.active:
+        return 0
+    conn = db.conn()
+    cached = {
+        row["artist"]: row["fetched_at"]
+        for row in conn.execute("SELECT artist, fetched_at FROM lastfm_similar_cache")
+    }
+    fetched = 0
+    for seed in _disliked_artists(conn):
+        if fetched >= batch:
+            break
+        key = _norm(seed)
+        if not key:
+            continue
+        stamp = cached.get(key)
+        if stamp is not None and _fresh(stamp, cfg.discovery.cache_ttl_days):
+            continue  # already covered within the TTL
+        result = similar(seed, cfg)  # list | None
+        if result is None:
+            continue  # transient failure — don't cache, retry next pass (never poison)
+        conn.execute(
+            "INSERT INTO lastfm_similar_cache (artist, similar, fetched_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(artist) DO UPDATE SET similar = excluded.similar, "
+            "fetched_at = excluded.fetched_at",
+            (key, json.dumps(result), _now_iso()),
+        )
+        conn.commit()
+        fetched += 1
+    if fetched:
+        log.info("disliked-seed similar cache: fetched %d list(s)", fetched)
+    return fetched
 
 
 def _blocked_artists(conn, cfg: Config) -> set[str]:
@@ -393,7 +466,8 @@ def build_scoring_context(conn, cfg: Config) -> ScoringContext:
         bands=_dominant_bands(conn, cfg),
         library_counts=_library_tag_counts(conn),
         neighbor_affinity=build_neighbor_affinity(
-            load_similar_cache(conn), profile["artist_weights"]
+            load_similar_cache(conn), profile["artist_weights"],
+            min_disliked_seeds=cfg.discovery.graph_min_disliked_seeds,
         ),
         harmonic_bonus=cfg.discovery.harmonic_bonus,
         novelty_bonus=cfg.discovery.novelty_bonus,
@@ -417,6 +491,19 @@ def build_scoring_context(conn, cfg: Config) -> ScoringContext:
 _GRAPH_RANK_DECAY = 0.85    # neighbour at rank i contributes seed_weight * DECAY**i
 _GRAPH_AFFINITY_CAP = 1.5   # |summed affinity| clamp per candidate artist (hub-bias guard)
 
+# The self-gate that closes the hole PR #41's back-test found. That gate REJECTED the term because
+# the cache held only *liked* seeds' neighbourhoods (11 lists; 2 disliked artists), so affinity was
+# a one-sided "near a liked artist" signal — and the downvoted auditions were themselves drawn from
+# those liked neighbourhoods, so negatives sat *closer* than positives (mean +0.093 vs +0.077). The
+# fix is `fetch_disliked_similar` seeding the negative side; this constant makes the term REFUSE to
+# fire until that coverage exists. Until at least this many cached seeds carry a *negative* profile
+# weight, `build_neighbor_affinity` returns an empty map (term contributes 0), so a freshly-deployed
+# instance behaves exactly like today (graph off) and the term can never regress to the rejected
+# liked-only behaviour. Chosen at 10: the live DB has 139 distinct downvoted artists, so 10 is a few
+# idle cycles of `disliked_seed_batch` fetching (real coverage, ~7% of the disliked set and 5× the
+# accidental 2-seed overlap that the gate rejected) while still gating out any liked-only regime.
+_GRAPH_MIN_DISLIKED_SEEDS = 10
+
 
 def load_similar_cache(conn) -> dict[str, list[str]]:
     """Read `lastfm_similar_cache` into `{normalized seed artist → [similar names]}` (no network).
@@ -437,6 +524,7 @@ def build_neighbor_affinity(
     *,
     rank_decay: float | None = None,
     cap: float | None = None,
+    min_disliked_seeds: int | None = None,
 ) -> dict[str, float]:
     """Signed, rank-decayed, capped graph affinity per candidate artist — pure and testable.
 
@@ -445,9 +533,22 @@ def build_neighbor_affinity(
     disliked seed pushes its neighbours down, and later ranks matter less). The per-candidate sum is
     then clamped to `±cap` so no single over-connected artist dominates. Seeds the profile is
     neutral on (weight 0 — including, in the LOO world, the held-out row's own artist) contribute
-    nothing, which is exactly the leakage guard the back-test relies on."""
+    nothing, which is exactly the leakage guard the back-test relies on.
+
+    **Self-gate (the PR #41 unlock).** The term only earns its keep when the *negative* side has
+    real coverage — that was the failure PR #41's gate caught (liked-only cache → negatives sat
+    closer than positives). If fewer than `min_disliked_seeds` cached seeds carry a negative profile
+    weight, this returns an empty map, so the term contributes 0 and a freshly-deployed instance is
+    identical to graph-off until `fetch_disliked_similar` has dripped in coverage. It can therefore
+    never regress to the rejected liked-only behaviour, regardless of the configured `graph_bonus`."""
     decay = _GRAPH_RANK_DECAY if rank_decay is None else rank_decay
     limit = _GRAPH_AFFINITY_CAP if cap is None else cap
+    floor = _GRAPH_MIN_DISLIKED_SEEDS if min_disliked_seeds is None else min_disliked_seeds
+    disliked_seeds = sum(
+        1 for seed_key in similar_cache if artist_weights.get(seed_key, 0.0) < 0
+    )
+    if disliked_seeds < floor:
+        return {}   # negative side too thin — refuse to fire (never liked-only again)
     affinity: dict[str, float] = {}
     for seed_key, sims in similar_cache.items():
         w = artist_weights.get(seed_key, 0.0)
