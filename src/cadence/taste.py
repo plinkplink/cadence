@@ -61,19 +61,98 @@ _RATING_WEIGHTS = {2: 2.0, 1: 1.0, -1: -1.0}
 # and a 👎 "too poppy" keeps pushing ``pop`` down — coherent with the mainstream guard rather than
 # fighting it (a rating-sign multiply would perversely up-weight ``pop`` on the 👎 that guard blocks).
 #
-# **Which chips realistically match crowd tags** (measured against the live library): ``too_poppy``
-# is the one with real teeth — ``pop`` is a common `lastfm_tags` token, so criticising it sharpens the
-# established pop-downweight. ``too_repetitive`` occasionally matches. ``great_highs`` /
-# ``buildup_too_long`` name production qualities with no crowd-tag counterpart, and ``wrong_energy``
-# is directionally ambiguous (too much *or* too little), so they carry no matchable token and
-# contribute profile signal only if a candidate ever literally carries that word — an accepted no-op.
+# **Which chips realistically match crowd tags** (measured against the live library, 2026-07-05):
+# ``too_poppy`` is the one with real teeth — ``pop`` is a common `lastfm_tags` token, so criticising
+# it sharpens the established pop-downweight; keep it EXACTLY as-is (the mainstream guard in
+# ``discover._blocked_artists`` depends on the ``too_poppy`` key). ``too_mellow`` is the chip-vocab-v2
+# split of the old ``wrong_energy`` (24×, the top chip): a live probe found it nearly always meant
+# *too mellow / too little energy* (LLM cousins too_calm/too_chill/sleepy/low_energy/too_soft), so it
+# now carries the matchable low-energy tokens (chill/ambient/downtempo/calm) — the tokens a candidate
+# a runner would skip actually surfaces as. ``too_harsh`` is the rare directional counterpart. Both
+# ``too_repetitive`` and ``too_poppy`` occasionally-to-often match. ``great_highs`` /
+# ``buildup_too_long`` name production qualities with no crowd-tag counterpart, and
+# ``not_for_running`` (canonicalizing the not_for_running/not_good_for_running synonym pair the LLM
+# invented) is *profile-only* — there is no honest crowd-tag token for "unsuitable for running", so it
+# carries none and contributes profile signal only if a candidate literally carries that word (an
+# accepted no-op; the value is that the chip stops fragmenting into synonyms and reads cleanly).
+#
+# **Tag-targeted feedback (chip-vocab-v2).** Beyond the fixed vocabulary above, a `reason_tags` entry
+# of the form ``tag:-<tag>`` / ``tag:+<tag>`` is a *tag-targeted* chip: the listener pointed at ONE of
+# the track's own tags (from the ±-chip UI, whose vocabulary is the candidate's own
+# lastfm_tags/genre/subgenre) and said "this specific tag is why I disliked it" (−) or "more of this"
+# (+). It is matchable by construction — the token came straight from the candidate-tag vocabulary —
+# and folds into `tag_weights` with the chip's sign dominating the rating sign exactly like a named
+# chip: a ``tag:-soundtrack`` on a LIKED track STILL down-weights ``soundtrack`` (#42 polarity
+# semantics). Parsed by `_parse_tag_targeted`; see `_chip_signal`.
 REASON_CHIPS: dict[str, tuple[int, tuple[str, ...]]] = {
     "too_repetitive": (-1, ("repetitive",)),
     "too_poppy": (-1, ("pop", "poppy")),
+    "too_mellow": (-1, ("chill", "ambient", "downtempo", "calm")),
+    "too_harsh": (-1, ("harsh", "abrasive", "noise")),
     "great_highs": (+1, ("highs",)),
     "buildup_too_long": (-1, ("buildup",)),
-    "wrong_energy": (-1, ()),
+    "not_for_running": (-1, ()),
 }
+
+# Legacy → canonical chip names (chip-vocab-v2). Historical `reason_tags` distilled under the old
+# freeform regime (or the pre-split ``wrong_energy`` UI chip) must still resolve to a canonical
+# chip's polarity/tokens so months of rating history don't go dark on the vocabulary change. Keys are
+# in normalized snake_case form (`_norm(...).replace(" ", "_")`); they are intentionally NOT in
+# `REASON_CHIPS` (so they never appear in the UI vocab / the JS↔Python consistency check) — this map
+# is a read-time alias only. The `wrong_energy`→`too_mellow` mapping is the load-bearing one (the live
+# probe's directional finding); the rest fold the LLM's invented synonyms onto their canonical chip.
+_LEGACY_CHIPS: dict[str, str] = {
+    "wrong_energy": "too_mellow",
+    "too_calm": "too_mellow",
+    "too_chill": "too_mellow",
+    "sleepy": "too_mellow",
+    "low_energy": "too_mellow",
+    "too_soft": "too_mellow",
+    "too_aggressive": "too_harsh",
+    "too_intense": "too_harsh",
+    "too_noisy": "too_harsh",
+    "not_good_for_running": "not_for_running",
+}
+
+# Historical chips that named a specific crowd tag directly, before tag-targeted feedback existed —
+# now expressed going forward as ``tag:-<tag>``, but preserved here so months of history keep their
+# teeth. ``no_soundtracks`` (live: 7×) is the clear one: it points straight at the high-frequency
+# ``soundtrack`` crowd tag (26× in the library) with an unambiguous negative sense. Unlike
+# `_LEGACY_CHIPS` (name→canonical-name), these resolve straight to (polarity, tokens) since there is
+# no canonical UI chip for them — they are a read-time alias only, never in the UI vocab.
+_LEGACY_TOKEN_CHIPS: dict[str, tuple[int, tuple[str, ...]]] = {
+    "no_soundtracks": (-1, ("soundtrack",)),
+    "no_soundtrack": (-1, ("soundtrack",)),
+}
+
+
+def _resolve_chip(name: str) -> tuple[int, tuple[str, ...]]:
+    """A `reason_tags` name → (polarity, tokens), resolving legacy aliases first. Unknown → (0, ())."""
+    key = _norm(name).replace(" ", "_")
+    key = _LEGACY_CHIPS.get(key, key)
+    if key in REASON_CHIPS:
+        return REASON_CHIPS[key]
+    return _LEGACY_TOKEN_CHIPS.get(key, (0, ()))
+
+
+def _parse_tag_targeted(name: str) -> tuple[str, int] | None:
+    """Parse a tag-targeted `reason_tags` entry ``tag:±<tag>`` → ``(normalized tag, sign)``.
+
+    Returns None for anything that isn't a well-formed tag-target (a named chip / free-form tag).
+    The tag body is normalized the same way candidate tags are (`_norm`: casefold + collapse
+    whitespace, spaces PRESERVED — tag tokens like ``drum and bass`` are space-form), so the folded
+    weight lands on the exact key a candidate's own tag would match."""
+    s = (name or "").strip()
+    if len(s) < 5 or not s[:4].lower() == "tag:":
+        return None
+    body = s[4:]
+    sign_ch = body[:1]
+    if sign_ch not in ("+", "-"):
+        return None
+    tok = _norm(body[1:])
+    if not tok:
+        return None
+    return (tok, 1 if sign_ch == "+" else -1)
 
 _MAX_DIGEST_ROWS = 300   # cap the LLM prompt size; far above any realistic rated-track count
 
@@ -124,16 +203,26 @@ def _track_tags(row: dict) -> list[str]:
 
 
 def _chip_signal(row: dict) -> list[tuple[str, int]]:
-    """Reason chips of one rated track as ``(quality token, polarity)`` pairs (roadmap #7).
+    """Reason chips of one rated track as ``(quality token, polarity)`` pairs (roadmap #7 / v2).
 
-    Reads the row's `reason_tags`, keeps only the known chips in `REASON_CHIPS`, and expands each to
-    its matchable quality tokens with the chip's inherent polarity (+1 praise / −1 criticism).
-    Unknown / free-form reason_tags (the LLM distils notes into many one-off tags beyond the fixed UI
-    vocabulary) and chips with no crowd-tag counterpart are dropped — an unmapped chip is a graceful
-    no-op, not an error. The caller scales polarity by the rating magnitude, decay and chip weight."""
+    Reads the row's `reason_tags` and yields matchable ``(token, polarity)`` pairs from two families:
+
+      * **Named chips** — a `REASON_CHIPS` key (or a `_LEGACY_CHIPS` alias for history), expanded to
+        its matchable quality tokens with the chip's inherent polarity (+1 praise / −1 criticism).
+      * **Tag-targeted chips** — a ``tag:±<tag>`` entry (chip-vocab-v2): the exact tag token the
+        listener pointed at, with the chip's sign as polarity. Matchable by construction (the token
+        came from the candidate-tag vocabulary), so the sign — not the rating sign — dominates.
+
+    Unknown / free-form reason_tags (the LLM distils notes into one-off tags beyond the vocabulary)
+    and chips with no crowd-tag counterpart drop silently — an unmapped chip is a graceful no-op,
+    not an error. The caller scales polarity by the rating magnitude, decay and chip weight."""
     out: list[tuple[str, int]] = []
     for chip in _decode_list(row.get("reason_tags")):
-        polarity, tokens = REASON_CHIPS.get(_norm(chip).replace(" ", "_"), (0, ()))
+        targeted = _parse_tag_targeted(str(chip))
+        if targeted is not None:
+            out.append(targeted)
+            continue
+        polarity, tokens = _resolve_chip(str(chip))
         if not polarity:
             continue
         for tok in tokens:

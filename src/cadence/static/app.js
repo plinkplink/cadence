@@ -78,7 +78,65 @@ const FEEDBACK = [
   { v: 1, icon: '👍', title: 'upvote' },
   { v: 2, icon: '🔥', title: 'banger' },
 ];
-const REASON_TAGS = ['too_repetitive', 'great_highs', 'too_poppy', 'buildup_too_long', 'wrong_energy'];
+// Chip-vocab-v2 canonical reason chips (kept in lockstep with taste.REASON_CHIPS — the JS↔Python
+// consistency test enforces it). `wrong_energy` split into `too_mellow`/`too_harsh`; `not_for_running`
+// canonicalized. Legacy names still resolve server-side (taste._LEGACY_CHIPS) so history isn't lost.
+const REASON_TAGS = ['too_repetitive', 'too_poppy', 'too_mellow', 'too_harsh', 'buildup_too_long', 'great_highs', 'not_for_running'];
+
+// --- tag-targeted feedback (chip-vocab-v2) ----------------------------------
+// The listener points a ± at ONE of the track's OWN tags: "− soundtrack" = this tag is why I dislike
+// it, "+ neurofunk" = more of this. Stored namespaced inside reason_tags as "tag:-soundtrack" /
+// "tag:+neurofunk" (no migration); the profile folds it as a signed weight on that specific token.
+const TAG_CHIP_CAP = 8;   // small cap — the densest few tags, not a wall
+
+function trackOwnTags(t) {
+  // Union of the track's own tags (lastfm crowd tags + subgenre + genre), deduped + capped.
+  const seen = new Set();
+  const out = [];
+  const add = (x) => {
+    const k = (x == null ? '' : String(x)).trim().toLowerCase();
+    if (!k || seen.has(k)) return;
+    seen.add(k); out.push(k);
+  };
+  (Array.isArray(t.lastfm_tags) ? t.lastfm_tags : []).forEach(add);
+  add(t.subgenre); add(t.genre);
+  return out.slice(0, TAG_CHIP_CAP);
+}
+
+function tagChipState(reasonTags, tag) {   // -1 disliked / +1 wanted / 0 untouched
+  if (reasonTags.includes(`tag:+${tag}`)) return 1;
+  if (reasonTags.includes(`tag:-${tag}`)) return -1;
+  return 0;
+}
+
+function setTagChip(reasonTags, tag, sign) {   // sign 0 clears both; ±1 sets exclusively
+  for (const s of ['+', '-']) {
+    const i = reasonTags.indexOf(`tag:${s}${tag}`);
+    if (i >= 0) reasonTags.splice(i, 1);
+  }
+  if (sign) reasonTags.push(`tag:${sign > 0 ? '+' : '-'}${tag}`);
+}
+
+// Render the ± tag chips into `container`, mutating `reasonTags` in place on tap (re-click clears).
+function renderTagChips(container, reasonTags, tags, onChange) {
+  if (!container) return;
+  container.innerHTML = tags.map((tag) => {
+    const st = tagChipState(reasonTags, tag);
+    return `<span class="tagchip">`
+      + `<button class="tt tt-neg${st < 0 ? ' on' : ''}" data-tag="${esc(tag)}" data-sign="-1" title="− ${esc(tag)}: this tag is why I dislike it">−</button>`
+      + `<span class="tt-label">${esc(tag)}</span>`
+      + `<button class="tt tt-pos${st > 0 ? ' on' : ''}" data-tag="${esc(tag)}" data-sign="1" title="+ ${esc(tag)}: more like this">+</button>`
+      + `</span>`;
+  }).join('');
+  container.querySelectorAll('.tt').forEach((b) => b.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const tag = b.dataset.tag;
+    const sign = Number(b.dataset.sign);
+    setTagChip(reasonTags, tag, tagChipState(reasonTags, tag) === sign ? 0 : sign);
+    renderTagChips(container, reasonTags, tags, onChange);
+    if (onChange) onChange();
+  }));
+}
 
 function feedbackButtons(t) {
   return `<span class="fb" data-id="${t.id}">` + FEEDBACK.map((f) =>
@@ -378,6 +436,7 @@ function renderWhyPanel(t) {
 }
 
 let editFb = { feedback: null, reason_tags: [] };
+let editTags = [];            // the track's own tags, offered as ± tag-targeted chips
 let editIsAudition = false;   // audition context: feedback save refreshes the queue + closes
 async function openEdit(id) {
   editId = id;
@@ -399,6 +458,7 @@ async function openEdit(id) {
     $('#trim-end').value = Number(t.trim_end_sec ?? (t.duration_sec ?? 0)).toFixed(2);
     $('#trim-dur').textContent = `duration: ${fmtDur(t.duration_sec)} (${fmt1(t.duration_sec)}s)`;
     editFb = { feedback: t.feedback ?? null, reason_tags: Array.isArray(t.reason_tags) ? [...t.reason_tags] : [] };
+    editTags = trackOwnTags(t);
     $('#edit-notes').value = t.notes || '';
     renderEditFb();
     $('#edit-modal').classList.remove('hidden');
@@ -421,6 +481,9 @@ function renderEditFb() {
     if (i >= 0) editFb.reason_tags.splice(i, 1); else editFb.reason_tags.push(c);
     renderEditFb();
   }));
+  // Tag-targeted ± chips from the track's own tags (chip-vocab-v2). Mutate editFb.reason_tags in
+  // place; they ride the same /feedback save. The chips render nothing when the track has no tags.
+  renderTagChips($('#edit-tag-chips'), editFb.reason_tags, editTags);
 }
 
 $('#fb-save').addEventListener('click', async () => {
@@ -646,6 +709,19 @@ function highlightTriage() {
   });
   const sel = rows[triageSel];
   if (sel) sel.scrollIntoView({ block: 'nearest' });
+  renderTriageTags();
+}
+
+// The selected triage row's own tags as ± tag-targeted chips (chip-vocab-v2). Mutates the selected
+// track's reason_tags in place, so the next rate key (f/h/x) carries them through triageAct → the
+// single feedback endpoint. Empty when the row has no tags to target.
+function renderTriageTags() {
+  const panel = $('#triage-tags');
+  if (!panel) return;
+  const t = audTracks[triageSel];
+  if (!t) { panel.innerHTML = ''; return; }
+  if (!Array.isArray(t.reason_tags)) t.reason_tags = [];
+  renderTagChips(panel, t.reason_tags, trackOwnTags(t));
 }
 
 function moveTriage(delta) {

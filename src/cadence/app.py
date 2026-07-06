@@ -24,7 +24,7 @@ from .config import Config, load_config
 from .db import Database, get_setting, set_setting
 from .enqueue import enqueue
 from .pipeline import PipelineError
-from .worker import LIBRARIAN_PROMPT_KEY, Worker
+from .worker import LIBRARIAN_PROMPT_KEY, Worker, redistill_notes_for_chips_v2
 from .librarian import _SYSTEM as DEFAULT_LIBRARIAN_PROMPT
 
 # Statuses where the worker may be touching the file/row right now — refuse delete to avoid a race.
@@ -305,6 +305,11 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
     db.init()
     cfg.paths.library_dir.mkdir(parents=True, exist_ok=True)
     cfg.download.yt_dlp_archive.parent.mkdir(parents=True, exist_ok=True)
+
+    # chip-vocab-v2 one-shot: re-distill the notes distilled under the old freeform chip regime, so
+    # they pick up the canonical/tag-targeted prompt. Idempotent + settings-gated — fires once, then
+    # the worker's characterize idle pass re-distills them on its own (see redistill_notes_for_chips_v2).
+    redistill_notes_for_chips_v2(db)
 
     # `worker` is injectable so tests can supply a no-op drainer instead of one that
     # would fire real yt-dlp downloads the moment a row is enqueued.

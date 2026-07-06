@@ -63,6 +63,21 @@ def _fake_clean_tags(raw_title, cfg, channel=None, system_prompt=None):
     return CLEAN
 
 
+def _insert(db, *, youtube_id, feedback=None, notes=None, chars_done=1,
+            status="ready", tags_cleaned=1) -> int:
+    """Minimal ready-track insert for the one-shot backfill test (no DSP, just the columns it reads)."""
+    conn = db.conn()
+    cur = conn.execute(
+        "INSERT INTO tracks (youtube_id, source_url, raw_title, status, tags_cleaned, "
+        "feedback, notes, chars_done, created_at, updated_at) "
+        "VALUES (?, ?, 'raw', ?, ?, ?, ?, ?, '2026-01-01', '2026-01-01')",
+        (youtube_id, f"https://youtu.be/{youtube_id}", status, tags_cleaned,
+         feedback, notes, chars_done),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
 # R2 stand-ins: characterization infers attributes + distills notes; Last.fm returns crowd tags.
 def _fake_characterize(raw_title, cfg, *, artist=None, title=None, channel=None, notes=None,
                        system_prompt=None):
@@ -395,6 +410,54 @@ def test_characterize_distills_notes_into_chips(cfg):
 def test_characterize_raises_tag_validation_error_after_exhausting_retries(cfg):
     with pytest.raises(TagValidationError):
         characterize("raw", cfg, chat=lambda m, c: "never valid", retries=2)
+
+
+def test_characterize_accepts_canonical_freeform_and_tag_targeted_chips(cfg):
+    """chip-vocab-v2 distill: the prompt steers toward canonical + tag-targeted chips, but the schema
+    still accepts a mix of canonical (`too_mellow`), free-form (`wonky_mix`), and tag-targeted
+    (`tag:-soundtrack`) forms — all are just strings, so `_validate_retry` passes them through."""
+    seen = {}
+
+    def chat(messages, cfg):
+        seen["system"] = messages[0]["content"]
+        return ('{"genre":"electronic","subgenre":"neurofunk","mood":"dark",'
+                '"reason_tags":["too_mellow","tag:-soundtrack","tag:+neurofunk","wonky_mix"]}')
+
+    chars = characterize("raw", cfg, chat=chat, notes="too chilled, sounds like a film score")
+    assert chars.reason_tags == ["too_mellow", "tag:-soundtrack", "tag:+neurofunk", "wonky_mix"]
+    # The v2 prompt actually names the canonical vocab + the tag-targeted grammar.
+    assert "too_mellow" in seen["system"] and "tag:-" in seen["system"]
+
+
+def test_redistill_notes_one_shot_fires_once_and_is_idempotent(db):
+    """chip-vocab-v2 one-shot: reset chars_done only for RATED + NOTED tracks, once, settings-gated."""
+    from cadence import worker as worker_mod
+    from cadence.db import get_setting
+
+    rated_noted = _insert(db, youtube_id="ratednote01", feedback=1,
+                          notes="loved the drop", chars_done=1)
+    rated_nonote = _insert(db, youtube_id="ratednonote", feedback=-1, chars_done=1)
+    unrated_noted = _insert(db, youtube_id="unratednote", feedback=None,
+                            notes="some prose", chars_done=1)
+    blank_note = _insert(db, youtube_id="blanknote01", feedback=2, notes="   ", chars_done=1)
+
+    n = worker_mod.redistill_notes_for_chips_v2(db)
+    assert n == 1                                            # only the rated + real-note row
+    assert get_setting(db.conn(), worker_mod.CHIPS_V2_REDISTILL_KEY) is not None
+
+    def _chars(tid):
+        return db.conn().execute("SELECT chars_done FROM tracks WHERE id = ?", (tid,)).fetchone()[0]
+
+    assert _chars(rated_noted) == 0                          # marked for re-distill
+    assert _chars(rated_nonote) == 1                         # no note → untouched
+    assert _chars(unrated_noted) == 1                        # unrated → untouched
+    assert _chars(blank_note) == 1                           # whitespace-only note → untouched
+
+    # Re-firing is a no-op even after the flags were re-set — settings-gated idempotency.
+    db.conn().execute("UPDATE tracks SET chars_done = 1 WHERE id = ?", (rated_noted,))
+    db.conn().commit()
+    assert worker_mod.redistill_notes_for_chips_v2(db) == 0
+    assert _chars(rated_noted) == 1                          # not touched the second time
 
 
 # ---- LLM librarian: structured-output validate-and-retry (never regex) ------

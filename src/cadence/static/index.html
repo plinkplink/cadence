@@ -99,6 +99,9 @@
           <thead><tr><th class="num">Score</th><th>Track</th><th>Source</th><th>Why</th><th>Play</th><th>Rate</th></tr></thead>
           <tbody></tbody>
         </table>
+        <!-- Tag-targeted ± chips for the selected row: tap before rating to point the verdict at a
+             specific tag ("− soundtrack" / "+ neurofunk"). Mutates the row's reason_tags in place. -->
+        <div id="triage-tags" class="tag-chips"></div>
       </div>
       <!-- One shared preview player for triage mode (space toggles the selected row's preview). -->
       <audio id="triage-audio" preload="none"></audio>
@@ -228,6 +231,7 @@
             <p class="muted">Feedback <span class="muted">— a downvote drops the track from the player at the next sync.</span></p>
             <div id="edit-fb" class="fb-rate"></div>
             <div id="edit-chips" class="chips"></div>
+            <div id="edit-tag-chips" class="tag-chips" title="tap − if a tag is why you dislike it, + for more like it"></div>
             <textarea id="edit-notes" rows="2" placeholder="notes (optional)…"></textarea>
             <div>
               <button id="fb-save">Save feedback</button>

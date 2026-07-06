@@ -196,6 +196,17 @@ table.triage tr.playing .tr-play { color: var(--accent); }
   padding: 3px 10px; font-size: 12px; color: var(--muted); }
 .chip:hover { color: var(--fg); }
 .chip.on { background: #1f3a4a; color: #9ad2ff; border-color: var(--accent); }
+/* Tag-targeted ± chips (chip-vocab-v2): the track's own tags with a − / + toggle each. */
+.tag-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.tag-chips:empty { display: none; }
+.tagchip { display: inline-flex; align-items: center; background: var(--panel-2);
+  border: 1px solid var(--border); border-radius: 12px; overflow: hidden; font-size: 12px; }
+.tagchip .tt-label { padding: 3px 8px; color: var(--muted); }
+.tagchip .tt { padding: 3px 8px; background: transparent; border: none; color: var(--muted);
+  cursor: pointer; font-weight: 600; line-height: 1; }
+.tagchip .tt:hover { color: var(--fg); }
+.tagchip .tt.tt-pos.on { background: #1f3a4a; color: #9ad2ff; }
+.tagchip .tt.tt-neg.on { background: #4a1f28; color: #ff9ab0; }
 #fb-save { margin-top: 12px; }
 /* R2 read-only attribute line in the editor (genre · subgenre · mood + Last.fm crowd tags). */
 .attrs { margin: -6px 0 10px; font-size: 12px; }
