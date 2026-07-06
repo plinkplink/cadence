@@ -151,6 +151,12 @@ class Discovery:
     graph_bonus: float          # weight of the Last.fm graph-affinity term (roadmap #4; 0 disables)
     graph_min_disliked_seeds: int  # self-gate: graph term stays 0 until this many 👎 seeds are cached
     score_floor: float          # drop a candidate before download if its provisional score is below this
+    # Roadmap #6 implicit preview telemetry. `implicit_bonus` weights the separable, capped play/skip
+    # term in `score_candidate` (0 = OFF, the opt-in default — single-user implicit signal is noisy
+    # and must never swamp an explicit rating). `implicit_dwell_sec` is the play-through threshold: a
+    # preview reaching it counts as a full listen, shorter is an early skip (also the metrics split).
+    implicit_bonus: float
+    implicit_dwell_sec: float
 
 
 @dataclass(frozen=True)
@@ -350,6 +356,8 @@ def from_dict(data: dict) -> Config:
             graph_bonus=float(disc.get("graph_bonus", 0.0)),
             graph_min_disliked_seeds=int(disc.get("graph_min_disliked_seeds", 10)),
             score_floor=float(disc.get("score_floor", 0.0)),
+            implicit_bonus=float(disc.get("implicit_bonus", 0.0)),
+            implicit_dwell_sec=float(disc.get("implicit_dwell_sec", 20.0)),
         ),
         monitor=Monitor(
             enabled=bool(mon.get("enabled", False)),
