@@ -126,6 +126,27 @@ sudo udevadm trigger --action=add /dev/sdc1     # fire the rule without repluggi
 
 ---
 
+## Phone (Jelly Star, over WLAN via Syncthing)
+
+`cadence-phone-sync.timer` bakes the same mp3 device copy into `~/Cadence/var/phone` every 10 min
+(`[phone]` in config.toml). Syncthing shares that dir as folder `cadence-music` — **send-only** here,
+**receive-only** on the phone at `Music/Cadence` — so the phone catches up whenever it's on the WLAN.
+Auxio 4.x doesn't use MediaStore: `Music/Cadence` must be added under Auxio → Settings → Music folders.
+```bash
+sudo systemctl start cadence-phone-sync          # bake now instead of waiting for the timer
+journalctl -u cadence-phone-sync --no-pager -n 30
+systemctl list-timers cadence-phone-sync.timer
+# Syncthing state for the folder (API key lives in the server's Syncthing config)
+K=$(grep -oP '(?<=<apikey>)[^<]+' ~/.local/state/syncthing/config.xml)
+curl -s -H "X-API-Key: $K" 'http://127.0.0.1:8384/rest/db/completion?folder=cadence-music'
+# Phone side over USB (debugging on): is Syncthing-Fork running? what landed?
+adb shell pidof libsyncthingnative.so; adb shell ls /sdcard/Music/Cadence | wc -l
+```
+Install (one-time): `sudo cp ~/Cadence/deploy/cadence-phone-sync.{service,timer} /etc/systemd/system/
+&& sudo systemctl daemon-reload && sudo systemctl enable --now cadence-phone-sync.timer`
+
+---
+
 ## Force a clean re-download of one track
 
 yt-dlp's `--download-archive` skips anything it's seen — even if the file was deleted. To truly

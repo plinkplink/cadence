@@ -160,8 +160,16 @@ format      = "mp3"                      # device copy codec; cheap player wants
 size_cap_gb = 60                         # leave headroom under 64; oldest tracks rotate out over cap
 mount       = "/media/<user>/<label>"   # legacy/unused on a headless server
 
+[phone]
+# WLAN phone sync. cadence-phone-sync.timer bakes the same mp3 device copy into `staging_dir`;
+# Syncthing shares that dir send-only to the phone (receive-only there, e.g. Music/Cadence), so
+# the phone catches up whenever it's on the WLAN. See deploy/cadence-phone-sync.service.
+enabled     = false
+staging_dir = "/home/<user>/Cadence/var/phone"   # default: next to the library dir
+size_cap_gb = 60
+
 [loudness]
-target_lufs = -16          # single-device default; -14 if mixing w/ streaming sources (Phase 2)
+target_lufs = -16         # single-device default; -14 if mixing w/ streaming sources (Phase 2)
 
 [art]
 musicbrainz_enabled = true   # fetch a real cover (MusicBrainz → Cover Art Archive) when tags are
