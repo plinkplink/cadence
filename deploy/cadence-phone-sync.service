@@ -1,0 +1,22 @@
+# Cadence — WLAN phone sync oneshot. Reconciles [phone].staging_dir to the ready library (same
+# mp3 bake as the RUNPLAYER); Syncthing mirrors that dir to the phone as a send-only folder.
+# Fired by cadence-phone-sync.timer; also runnable by hand:  sudo systemctl start cadence-phone-sync
+#
+# Runs as plink (no mount involved), so the staging files are plink-owned for Syncthing to read.
+#
+# Install:
+#   sudo cp deploy/cadence-phone-sync.{service,timer} /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now cadence-phone-sync.timer
+
+[Unit]
+Description=Cadence: bake the ready library into the phone's Syncthing staging dir
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=plink
+WorkingDirectory=/home/plink/Cadence
+Environment=PATH=/home/plink/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/plink/Cadence/.venv/bin/python -m cadence.phone_sync
+Nice=10
+TimeoutStartSec=3600

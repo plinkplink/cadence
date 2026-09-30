@@ -220,7 +220,10 @@ def _is_stale(device_file: Path, updated_at: str | None) -> bool:
 # ---- reconcile an already-mounted directory to the desired set -----------------
 
 
-def sync_to_device(db: Database, cfg: Config, dest_dir: Path, *, export=pipeline.export_for_device) -> SyncResult:
+def sync_to_device(
+    db: Database, cfg: Config, dest_dir: Path, *,
+    export=pipeline.export_for_device, tmp_dir: Path | None = None,
+) -> SyncResult:
     """Make `dest_dir` (an already-mounted device) hold exactly the kept ready tracks.
 
     Reconcile, not append: export tracks that are missing, **re-bake those edited since their
@@ -229,9 +232,15 @@ def sync_to_device(db: Database, cfg: Config, dest_dir: Path, *, export=pipeline
     re-encode on every plug-in), and delete device files no longer in the kept set (rotated out,
     demoted to duplicate, or deleted from the library). A single track's export failure is
     isolated, logged, and recorded — it never aborts the rest of the sync.
+
+    `tmp_dir` (same filesystem as `dest_dir`): bake each file there and move it in whole, so a
+    watcher on `dest_dir` (the phone's Syncthing folder) never sees a half-written mp3.
     """
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
+    if tmp_dir is not None:
+        tmp_dir = Path(tmp_dir)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
 
     keep, dropped = select_tracks(db, cfg)
     desired = _resolve_names(keep)
@@ -259,16 +268,19 @@ def sync_to_device(db: Database, cfg: Config, dest_dir: Path, *, export=pipeline
             result.errors.append(f"{track['youtube_id']}: source file missing ({src})")
             log.warning("track %s source file missing: %s", track["youtube_id"], src)
             continue
+        out = (tmp_dir or dest_dir) / name
         try:
             export(
-                src, dest_dir / name, cfg,
+                src, out, cfg,
                 trim_start_sec=track["trim_start_sec"],
                 trim_end_sec=track["trim_end_sec"],
             )
+            if tmp_dir is not None:
+                out.replace(dest_dir / name)
             (result.rebaked if present else result.copied).append(name)
             log.info("%s %s -> %s", "re-baked" if present else "exported",
                      track["youtube_id"], name)
-        except PipelineError as e:
+        except (PipelineError, OSError) as e:  # OSError: the tmp → dest move
             result.errors.append(f"{track['youtube_id']}: {e}")
             log.warning("export failed for %s: %s", track["youtube_id"], e)
 

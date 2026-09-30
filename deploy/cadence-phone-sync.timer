@@ -1,0 +1,13 @@
+# Re-run the phone sync every 10 minutes. Each run is idempotent (unchanged files are skipped),
+# so a quiet library costs a DB read; new/edited tracks reach the phone within ~10 min + Syncthing.
+# A oneshot still running when the timer fires is not started twice.
+
+[Unit]
+Description=Periodic Cadence phone sync
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

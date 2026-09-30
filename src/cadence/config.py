@@ -211,6 +211,18 @@ class Device:
 
 
 @dataclass(frozen=True)
+class Phone:
+    """WLAN phone sync: bake the device copy into a local staging dir that Syncthing mirrors.
+
+    Same export as the RUNPLAYER (mp3, loudness + trim baked, FAT32-safe names) — the phone
+    just gets its own size cap. Off unless `[phone].enabled`.
+    """
+    enabled: bool = False
+    staging_dir: Path = Path("var/phone")  # the Syncthing send-only folder root
+    size_cap_gb: float = 60
+
+
+@dataclass(frozen=True)
 class Loudness:
     target_lufs: float
 
@@ -257,6 +269,7 @@ class Config:
     art: Art
     trim: Trim
     dedup: Dedup
+    phone: Phone = Phone()
 
 
 def from_dict(data: dict) -> Config:
@@ -276,6 +289,7 @@ def from_dict(data: dict) -> Config:
     art = data.get("art", {})
     trim = data.get("trim", {})
     dedup = data.get("dedup", {})
+    ph = data.get("phone", {})
 
     transcode = dl.get("transcode", "native")
     if transcode not in ("native", "mp3"):
@@ -391,6 +405,12 @@ def from_dict(data: dict) -> Config:
             acoustic_enabled=bool(dedup.get("acoustic_enabled", True)),
             acoustic_threshold=float(dedup.get("acoustic_threshold", 0.90)),
             acoustic_length_sec=int(dedup.get("acoustic_length_sec", 120)),
+        ),
+        phone=Phone(
+            enabled=bool(ph.get("enabled", False)),
+            # Default next to the library (var/phone), so it's gitignored state like the rest.
+            staging_dir=Path(ph.get("staging_dir", Path(paths["library_dir"]).parent / "phone")),
+            size_cap_gb=float(ph.get("size_cap_gb", 60)),
         ),
     )
 
