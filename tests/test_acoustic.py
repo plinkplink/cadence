@@ -11,8 +11,9 @@ from __future__ import annotations
 import dataclasses
 import json
 
-from cadence import discover, eval as backtest, pipeline
-from cadence.discover import AcousticModel, build_acoustic_model, score_candidate
+from cadence import discover, pipeline
+from cadence import eval as backtest
+from cadence.discover import build_acoustic_model, score_candidate
 
 
 def _rows(liked, disliked, feedback_liked=2):
@@ -224,6 +225,7 @@ def test_api_why_line_names_acoustic_match_when_enabled(cfg, db):
     # With acoustic_bonus > 0, a cold audition (no tags, unrated artist) whose vector sits near the
     # liked cluster gets the human "sounds like your likes" reason — the crate-digger payoff.
     from fastapi.testclient import TestClient
+
     from cadence.app import create_app
 
     cfg = _acoustic_cfg(cfg, bonus=1.0)
@@ -301,8 +303,8 @@ def test_worker_extracts_features_and_sets_done_flag(db, cfg):
 
 
 def test_worker_feature_failure_leaves_flag_unset_for_retry(db, cfg):
-    from cadence.worker import Worker
     from cadence.pipeline import PipelineError
+    from cadence.worker import Worker
 
     def boom(path):
         raise PipelineError("decode blew up")

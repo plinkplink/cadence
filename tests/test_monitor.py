@@ -9,14 +9,13 @@ assert the tracks / cooldown stamps that result. Covers the archive.txt diff, id
 from __future__ import annotations
 
 import dataclasses
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 
 from cadence import monitor, pipeline
 from cadence.app import create_app
-
 
 # ---- helpers ----------------------------------------------------------------
 
@@ -64,7 +63,7 @@ def _tracks(db, playlist_id):
     ).fetchall()
 
 
-T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 
 
 # ---- URL / archive parsing --------------------------------------------------

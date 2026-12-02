@@ -7,7 +7,7 @@ returns the existing row's status instead of creating a duplicate or a second do
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from .db import Database
 
@@ -33,7 +33,7 @@ def extract_youtube_id(url: str) -> str | None:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def enqueue(

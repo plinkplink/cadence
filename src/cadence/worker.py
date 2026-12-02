@@ -31,17 +31,17 @@ import json
 import logging
 import threading
 import time
-from datetime import datetime, timezone
-from typing import Callable
+from collections.abc import Callable
+from datetime import UTC, datetime
 
 from . import art, dedup, discover, eval, lastfm, librarian, monitor, pipeline, taste
 from .config import Config
 from .db import Database, get_setting, set_setting
 from .librarian import Characterization, TagSet
+from .pipeline import AudioFacts, DownloadResult, PipelineError
 
 # settings key holding the dashboard-editable librarian system prompt (see db.settings table).
 LIBRARIAN_PROMPT_KEY = "librarian_system_prompt"
-from .pipeline import AudioFacts, DownloadResult, PipelineError
 
 log = logging.getLogger("cadence.worker")
 
@@ -54,7 +54,7 @@ CHIPS_V2_REDISTILL_KEY = "chips_v2_redistilled"
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def redistill_notes_for_chips_v2(db: Database) -> int:

@@ -39,7 +39,7 @@ metrics `collecting_since` field (the earliest row's timestamp, or None) lets th
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 log = logging.getLogger("cadence.outcomes")
 
@@ -55,7 +55,7 @@ _MIN_TERCILE_N = 6
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def record(
@@ -85,7 +85,7 @@ def record(
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (track_id, artist, title, discovered_via, candidate_score, verdict, _now_iso()),
         )
-    except Exception as e:  # noqa: BLE001 — the ledger is best-effort; never block the verdict
+    except Exception as e:  # the ledger is best-effort; never block the verdict
         log.warning("could not record audition outcome for track %s: %s", track_id, e)
 
 
@@ -116,7 +116,7 @@ def _parse(ts: str | None) -> datetime | None:
     except (ValueError, TypeError):
         return None
     if d is not None and d.tzinfo is None:
-        d = d.replace(tzinfo=timezone.utc)
+        d = d.replace(tzinfo=UTC)
     return d
 
 
@@ -173,9 +173,9 @@ def metrics(conn, *, window_days: int = _WINDOW_DAYS, recent_n: int = _RECENT_N)
 
     # Rolling window — a calendar window (last `window_days`) and the last `recent_n` verdicts, both
     # next to the all-time rate so the panel can show whether conversion is trending up or down.
-    cutoff = datetime.now(timezone.utc) - timedelta(days=window_days)
+    cutoff = datetime.now(UTC) - timedelta(days=window_days)
     windowed = [r for r in rows if (_parse(r["created_at"]) or datetime.min.replace(
-        tzinfo=timezone.utc)) >= cutoff]
+        tzinfo=UTC)) >= cutoff]
     recent = rows[-recent_n:] if recent_n > 0 else []
     window = {
         "days": window_days,

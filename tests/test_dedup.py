@@ -79,7 +79,7 @@ def test_find_fuzzy_duplicate_backward_ready_only(db):
     # Backward-only: the *earlier* row never points forward at the later near-match.
     assert dedup.find_fuzzy_duplicate(conn, first, "Aphex Twin", "Xtal", threshold=90) is None
     # A demoted row is not a valid canonical target.
-    dupe = _row("Aphex Twin", "Xtal", status="duplicate")
+    _row("Aphex Twin", "Xtal", status="duplicate")
     conn.commit()
     fresh = _row("Aphex Twin", "Xtal (Remaster)")
     conn.commit()
@@ -245,7 +245,7 @@ def test_worker_fuzzy_near_match_flags_for_review_not_demoted(db, cfg, fixture_a
 def test_worker_distinct_songs_are_not_flagged(db, cfg, fixture_audio):
     m = {"dQw4w9WgXcQ": fixture_audio, "abcdefghijk": fixture_audio}
     worker = _worker(db, cfg, m)
-    a = enqueue(db, "https://youtu.be/dQw4w9WgXcQ", artist="The Beatles", title="Yesterday")
+    enqueue(db, "https://youtu.be/dQw4w9WgXcQ", artist="The Beatles", title="Yesterday")
     b = enqueue(db, "https://youtu.be/abcdefghijk", artist="The Beatles", title="Let It Be")
     _drain(worker)
     r2 = db.conn().execute("SELECT * FROM tracks WHERE id=?", (b["id"],)).fetchone()

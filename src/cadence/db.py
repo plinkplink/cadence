@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 # §6 — FROZEN SPINE. Do not reshape; later phases only populate nullable columns.
@@ -258,6 +258,6 @@ def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
     conn.execute(
         "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-        (key, value, datetime.now(timezone.utc).isoformat()),
+        (key, value, datetime.now(UTC).isoformat()),
     )
     conn.commit()

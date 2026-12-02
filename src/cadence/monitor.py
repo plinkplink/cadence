@@ -24,7 +24,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from . import pipeline
@@ -41,7 +41,7 @@ _BARE_ID = re.compile(r"^[A-Za-z0-9_-]{13,}$")
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def extract_playlist_id(url: str) -> str | None:
@@ -187,7 +187,7 @@ def check_playlists(
     if not cfg.monitor.enabled:
         return result
 
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     conn = db.conn()
     due = _due_playlists(conn, cfg.monitor.interval_sec, now, force)
     if not due:

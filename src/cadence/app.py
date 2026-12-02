@@ -11,7 +11,7 @@ import logging
 import os
 import subprocess
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -20,15 +20,25 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import (
-    art, dedup, discover, eval, librarian, monitor, outcomes, pipeline, playlist, sync, taste,
+    art,
+    dedup,
+    discover,
+    eval,
+    librarian,
+    monitor,
+    outcomes,
+    pipeline,
+    playlist,
+    sync,
+    taste,
     telemetry,
 )
 from .config import Config, load_config
 from .db import Database, get_setting, set_setting
 from .enqueue import enqueue
+from .librarian import _SYSTEM as DEFAULT_LIBRARIAN_PROMPT
 from .pipeline import PipelineError
 from .worker import LIBRARIAN_PROMPT_KEY, Worker, redistill_notes_for_chips_v2
-from .librarian import _SYSTEM as DEFAULT_LIBRARIAN_PROMPT
 
 # Statuses where the worker may be touching the file/row right now — refuse delete to avoid a race.
 _IN_FLIGHT = ("queued", "downloading", "downloaded", "processing")
@@ -205,7 +215,7 @@ def _rate_track(conn, track_id: int, *, feedback: int | None,
     if feedback is None:
         feedback_at = None
     elif feedback != row["feedback"] or row["feedback_at"] is None:
-        feedback_at = datetime.now(timezone.utc).isoformat()
+        feedback_at = datetime.now(UTC).isoformat()
     else:
         feedback_at = row["feedback_at"]
     conn.execute(
@@ -367,7 +377,7 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         try:
             result = enqueue(db, req.url)
         except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+            raise HTTPException(status_code=400, detail=str(e)) from e
         worker.notify()
         return result
 
@@ -381,7 +391,7 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         try:
             urls = pipeline.expand_playlist(req.url, cfg)
         except PipelineError as e:
-            raise HTTPException(status_code=502, detail=f"playlist expand failed: {e}")
+            raise HTTPException(status_code=502, detail=f"playlist expand failed: {e}") from e
         if not urls:
             raise HTTPException(status_code=400, detail="playlist expanded to zero videos")
 
@@ -411,7 +421,7 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
             "UPDATE tracks SET trim_start_sec = ?, trim_end_sec = ?, updated_at = ? "
             "WHERE id = ?",
             (req.trim_start_sec, req.trim_end_sec,
-             datetime.now(timezone.utc).isoformat(), track_id),
+             datetime.now(UTC).isoformat(), track_id),
         )
         conn.commit()
         if cur.rowcount == 0:
@@ -431,7 +441,7 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         rows = db.conn().execute(
             "SELECT status, COUNT(*) AS n FROM tracks GROUP BY status"
         ).fetchall()
-        counts = {s: 0 for s in _STATUSES}
+        counts = dict.fromkeys(_STATUSES, 0)
         for row in rows:
             counts[row["status"]] = row["n"]  # an unexpected status still shows up
         return {"counts": counts, "total": sum(counts.values())}
@@ -738,7 +748,7 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         conn.execute(
             "UPDATE tracks SET artist = ?, title = ?, tags_cleaned = 1, "
             "chars_done = 0, lastfm_done = 0, updated_at = ? WHERE id = ?",
-            (artist, title, datetime.now(timezone.utc).isoformat(), track_id),
+            (artist, title, datetime.now(UTC).isoformat(), track_id),
         )
         conn.commit()
         return {"id": track_id, "artist": artist, "title": title}
@@ -799,10 +809,10 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
         try:
             art.embed_art(row["filepath"], image)
         except PipelineError as e:
-            raise HTTPException(status_code=400, detail=f"could not embed art: {e}")
+            raise HTTPException(status_code=400, detail=f"could not embed art: {e}") from e
         conn.execute(
             "UPDATE tracks SET art_done = 1, updated_at = ? WHERE id = ?",
-            (datetime.now(timezone.utc).isoformat(), track_id),
+            (datetime.now(UTC).isoformat(), track_id),
         )
         conn.commit()
         return {"ok": True, "bytes": len(image)}
@@ -894,7 +904,7 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
             "INSERT INTO saved_playlists (name, bpm_min, bpm_max, target_min, youtube_ids, "
             "created_at) VALUES (?, ?, ?, ?, ?, ?)",
             (req.name.strip(), req.bpm_min, req.bpm_max, req.target_min,
-             json.dumps(req.youtube_ids), datetime.now(timezone.utc).isoformat()),
+             json.dumps(req.youtube_ids), datetime.now(UTC).isoformat()),
         )
         conn.commit()
         return {"id": cur.lastrowid, "name": req.name.strip(), "count": len(req.youtube_ids)}
@@ -1004,15 +1014,15 @@ def create_app(cfg: Config | None = None, *, worker: Worker | None = None) -> Fa
 
         Non-blocking: a full library bake can take minutes, so we kick the systemd unit and
         return immediately; the UI then polls the queue/library to observe the result. Requires
-        the `deploy/cadence-sudoers` drop-in granting `plink` NOPASSWD on this exact command.
+        the `deploy/cadence-sudoers` drop-in granting the service user NOPASSWD on this exact command.
         """
         cmd = ["sudo", "systemctl", "start", "--no-block", "cadence-sync.service"]
         try:
             subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=10)
         except subprocess.CalledProcessError as e:
-            raise HTTPException(status_code=502, detail=f"could not start sync: {e.stderr.strip()}")
+            raise HTTPException(status_code=502, detail=f"could not start sync: {e.stderr.strip()}") from e
         except (FileNotFoundError, subprocess.TimeoutExpired) as e:
-            raise HTTPException(status_code=502, detail=f"could not start sync: {e}")
+            raise HTTPException(status_code=502, detail=f"could not start sync: {e}") from e
         return {"status": "started"}
 
     # ---- dashboard HTML (static, same-origin — no CORS needed) ----

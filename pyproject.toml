@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Self-hosted pipeline turning YouTube tracks into a clean, tagged, loudness-normalized offline audio library."
 readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
@@ -35,4 +36,26 @@ addopts = "-m 'not smoke'"     # Phase 1 gate (a) runs by default; opt into (b) 
 testpaths = ["tests"]
 markers = [
     "smoke: opt-in real end-to-end test (needs network, real yt-dlp/ffmpeg). Excluded by default.",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# Lint only: the codebase is not auto-formatted, so `ruff format` is deliberately not enforced.
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # import order
+    "B",        # bugbear: likely bugs
+    "UP",       # idioms that are out of date for the 3.11 floor
+    "SIM",      # needless complexity
+    "C4",       # comprehensions
+    "RUF100",   # stale `noqa` comments
+]
+ignore = [
+    "B905",     # zip() without strict=: several call sites rely on truncation; not worth a behaviour change
+    "SIM108",   # forcing a ternary makes the multi-condition branches harder to read
 ]

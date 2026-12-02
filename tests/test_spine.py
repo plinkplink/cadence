@@ -24,13 +24,13 @@ from cadence.worker import Worker
 
 # Deterministic enrichment seams so the spine tests stay offline (no real Ollama/DSP) and
 # focus on the download->ready transition; Phase 2 enrichment is covered by test_enrich.py.
-_FAKE_ENRICH = dict(
-    measure_loudness=lambda path, cfg: -16.0,
-    detect_bpm=lambda path: 120.0,
-    clean_tags=lambda raw_title, cfg, channel=None, system_prompt=None: TagSet(artist="A", title="T"),
-    write_tags=lambda path, tags: None,
-    characterize=lambda raw_title, cfg, **kw: Characterization(),
-)
+_FAKE_ENRICH = {
+    "measure_loudness": lambda path, cfg: -16.0,
+    "detect_bpm": lambda path: 120.0,
+    "clean_tags": lambda raw_title, cfg, channel=None, system_prompt=None: TagSet(artist="A", title="T"),
+    "write_tags": lambda path, tags: None,
+    "characterize": lambda raw_title, cfg, **kw: Characterization(),
+}
 
 RICK = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 RICK_ID = "dQw4w9WgXcQ"
@@ -174,6 +174,7 @@ def test_init_migrates_pre_channel_db(tmp_path):
     without disturbing existing rows — the frozen-spine forward-migration path. Covers both the
     Phase 2 `channel` column and the R1 recommendation-engine columns added in one pass."""
     import sqlite3
+
     from cadence.db import Database
 
     db_path = tmp_path / "old.db"
