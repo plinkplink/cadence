@@ -2,10 +2,10 @@
 # mp3 bake as the RUNPLAYER); Syncthing mirrors that dir to the phone as a send-only folder.
 # Fired by cadence-phone-sync.timer; also runnable by hand:  sudo systemctl start cadence-phone-sync
 #
-# Runs as plink (no mount involved), so the staging files are plink-owned for Syncthing to read.
+# Runs as <user> (no mount involved), so the staging files are <user>-owned for Syncthing to read.
 #
-# Install:
-#   sudo cp deploy/cadence-phone-sync.{service,timer} /etc/systemd/system/
+# Install (render the templates first — see deploy/README.md):
+#   sudo cp "$OUT"/cadence-phone-sync.{service,timer} /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now cadence-phone-sync.timer
 
 [Unit]
@@ -14,9 +14,9 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-User=plink
-WorkingDirectory=/home/plink/Cadence
-Environment=PATH=/home/plink/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/home/plink/Cadence/.venv/bin/python -m cadence.phone_sync
+User=<user>
+WorkingDirectory=/home/<user>/Cadence
+Environment=PATH=/home/<user>/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/<user>/Cadence/.venv/bin/python -m cadence.phone_sync
 Nice=10
 TimeoutStartSec=3600

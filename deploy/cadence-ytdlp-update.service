@@ -9,11 +9,11 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-User=plink
-WorkingDirectory=/home/plink/Cadence
+User=<user>
+WorkingDirectory=/home/<user>/Cadence
 # Bump yt-dlp to the latest allowed by pyproject and re-lock, then restart the helper.
-# The `+` runs only the restart as root: as User=plink it fails ("Interactive authentication
-# required"). The uv steps stay unprivileged so the .venv stays plink-owned.
-ExecStart=/home/plink/.local/bin/uv lock --upgrade-package yt-dlp
-ExecStart=/home/plink/.local/bin/uv sync
+# The `+` runs only the restart as root: as User=<user> it fails ("Interactive authentication
+# required"). The uv steps stay unprivileged so the .venv stays <user>-owned.
+ExecStart=/home/<user>/.local/bin/uv lock --upgrade-package yt-dlp
+ExecStart=/home/<user>/.local/bin/uv sync
 ExecStartPost=+/usr/bin/systemctl restart cadence.service

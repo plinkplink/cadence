@@ -4,13 +4,13 @@
 #
 # Runs as ROOT (no User=) because it mounts/umounts the device itself — this is a headless
 # server with no desktop automounter (cadence.sync.main does the mount-by-label → sync → umount,
-# fully self-contained, no udisks). It reads plink's library/DB (root can) and writes the device.
+# fully self-contained, no udisks). It reads <user>'s library/DB (root can) and writes the device.
 #
 # Invoked via the venv interpreter + `-m cadence.sync` rather than `uv run`, so a root start
-# never touches plink's uv-managed .venv permissions and no console-script regeneration is needed.
+# never touches <user>'s uv-managed .venv permissions and no console-script regeneration is needed.
 #
-# Install:
-#   sudo cp deploy/cadence-sync.service /etc/systemd/system/
+# Install (render the templates first — see deploy/README.md):
+#   sudo cp "$OUT"/cadence-sync.service /etc/systemd/system/
 #   sudo systemctl daemon-reload
 
 [Unit]
@@ -18,10 +18,10 @@ Description=Cadence: sync ready library to the RUNPLAYER device (mount → expor
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/plink/Cadence
-# ffmpeg (and the static toolchain) live in plink's ~/.local/bin — put it on PATH for root.
-Environment=HOME=/home/plink
-Environment=PATH=/home/plink/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/home/plink/Cadence/.venv/bin/python -m cadence.sync
+WorkingDirectory=/home/<user>/Cadence
+# ffmpeg (and the static toolchain) live in <user>'s ~/.local/bin — put it on PATH for root.
+Environment=HOME=/home/<user>
+Environment=PATH=/home/<user>/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/home/<user>/Cadence/.venv/bin/python -m cadence.sync
 # A full library bake can take a while on a CPU-light box; don't let systemd kill it early.
 TimeoutStartSec=1800
