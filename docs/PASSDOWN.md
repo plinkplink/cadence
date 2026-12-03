@@ -7,7 +7,41 @@ the standing contracts/gotchas that still bite, and open deferred work. Compress
 
 ---
 
-## NOW / NEXT — rec-engine roadmap COMPLETE: items 1–8 all shipped-or-decided (PRs #38–#49)
+## NOW / NEXT — the repo is PUBLIC (2026-12-03); rec-engine roadmap complete
+
+**The repo went public on 2026-12-03** after a three-PR prep, all merged 2026-12-02 (`main`
+`9fc234c`, suite **372 pass / 5 smoke deselected**): **#54** scrub + docs move + MIT licence,
+**#55** CI + ruff, **#56** README rewrite. Detail in the Release ledger; the rules that follow
+from being public are in Standing gotchas ("Public repo").
+
+**Not deployed yet.** #54–#56 change no runtime behaviour (docs, templates, lint-only edits), but
+the server checkout still sits on the merged-and-deleted `fix-ytdlp-update-restart` branch at
+`6758559` with the weekly timer's uncommitted `uv.lock` bump. Next time on the box: `git checkout
+main && git pull && uv sync && sudo systemctl restart cadence`.
+
+**Live rec-engine state, read 2026-12-03 (supersedes the "NOT yet deployed" lines below).**
+#45–#49 are live. The chips-v2 redistill fired 2026-07-06 (4 rated+noted rows still at
+`chars_done=0`). The `audio_features` backfill is complete (626/626 ready tracks; 437/448 rated).
+`acoustic_bonus` is absent from the live `config.toml`, so the 0.5 default applies. Last eval
+(2026-10-16): **AUC 0.6545 at n=425** (107 pos / 318 neg). Outcome ledger: 192 verdicts, 12%
+kept; keep-rate by score tercile 2% / 13% / 28% (n=47 each).
+
+**▶ NEXT (new, in rough order):**
+(a) **Tag-poor AUC did not hold on live data: 0.5038 at n=75**, against 0.6019 at n=56 in the
+sweep that shipped the acoustic term ON. Overall AUC rose, so the term is not obviously harmful,
+but it is not doing the job it was added for. Re-run the gate on a /tmp copy of the live DB with
+`acoustic_bonus` swept, and check whether the tag-poor population itself changed. The README
+states this figure publicly as an open problem.
+(b) **The taste profile has not rebuilt since 2026-10-16** although `ratings_since_profile` is 23
+against `profile_refresh_every_n=10`. Observed, not investigated. The profile text reads
+"auto-generated, no LLM", so the deterministic floor is in use; check whether the idle-tier
+rebuild is stalling or just waiting on the LLM endpoint.
+(c) the deploy step above; (d) the older items in the section below (`implicit_bonus` evaluation,
+`auc_tag_poor` in the Settings panel) still stand.
+
+---
+
+## Rec-engine roadmap state as of 2026-07-06 (history; deploy lines superseded above)
 
 **2026-07-05 was a three-wave build day, all parallel agents in worktrees, one branch+PR each,
 merged same-day** (details in the Release ledger): the **backlog batch** (#34 ListenBrainz / #35
@@ -213,6 +247,24 @@ that middleware first.)
 
 ## Standing gotchas (env, LLM, tests)
 
+- **Public repo (since 2026-12-03).** Everything pushed is world-readable, including PR bodies,
+  commit messages and this file. Never commit LAN addresses, account names, home paths or
+  anything from `.env` / `config.toml`; use the `<user>` / `<server-lan-ip>` placeholder style.
+  Screenshots show the real library, so only publish ones the owner has seen. Commits in this
+  checkout use the GitHub noreply identity (repo-local `git config`; the global one is still a
+  placeholder). Decided 2026-12-02: history was kept, not rewritten, so pre-December commits
+  carry the old author emails; `.mailmap` folds the placeholder identities for `git shortlog`.
+- **CI gates every PR**: `uvx ruff check src tests` plus `uv run pytest` on Python 3.11 and 3.13
+  (`.github/workflows/ci.yml`). Run both locally before pushing. Ruff is lint-only (no
+  formatter); B905 and SIM108 are ignored on purpose (see `pyproject.toml`). ruff and
+  `astral-sh/setup-uv` are pinned to exact versions; setup-uv has no moving major tag.
+- **`deploy/` files are templates.** They contain `<user>` placeholders; `sudo cp deploy/x.service`
+  installs a broken unit. Render first: `deploy/render.sh "$OUT"`, then copy from `$OUT`
+  (`deploy/README.md`). Rendering with the server's own user reproduces the installed units.
+- **Docs live in `docs/`** (`Cadence.md`, `CHEATSHEET.md`, this file). Code comments still say
+  "Cadence.md §N"; that is the same file.
+- **The agent's `gh` token cannot** read CI check results or issues, or edit repo settings.
+  `gh pr view N --json mergeStateStatus` is the only indirect CI signal; otherwise ask the owner.
 - **`PATH="$HOME/.local/bin:$PATH"` is required** — `uv`, `ffmpeg`, `gh`, `yt-dlp`, `fpcalc`,
   `deno` (symlink → `~/.deno/bin/deno`; must persist), and the librosa BPM decode all live there; a
   bare shell lacks it (symptom: `binary not found: ffmpeg` / `uv: command not found`). systemd
@@ -259,6 +311,16 @@ that middleware first.)
 
 ## Deferred — open
 
+- [ ] **Repo description and topics** are still the pre-public ones ("Platform for curating my
+      running playlists", no topics). Owner-only (repo settings). Suggested text is in PR #56's
+      session notes: a one-line description plus `python`, `fastapi`, `sqlite`, `self-hosted`,
+      `music`, `yt-dlp`, `ffmpeg`, `recommender-system`, `llm`, `systemd`.
+- [ ] **Stale remote branch `recommender-r2-characterize`**: PR #19 merged, but the branch holds
+      3 commits that are not in `main`. Left alone during the 2026-12-02 branch cleanup (46 merged
+      branches deleted). Inspect, then merge or delete.
+- [ ] **`zip(strict=True)` in the scorer (ruff B905).** `discover._standardize` / `_cosine` and
+      two sites in `eval.py` zip vectors without `strict=`; a length mismatch truncates silently.
+      Making it strict turns that into an exception, so it needs its own PR and a decision.
 - [ ] **API token auth.** The helper has no authentication and binds `0.0.0.0`: every route,
       including the `DELETE`s, the librarian-prompt `PUT` and `POST /api/sync-now` (which starts
       the root `cadence-sync.service` via the sudoers drop-in), is open to anything that can reach
@@ -319,6 +381,19 @@ that middleware first.)
 
 ## Release ledger (newest first — full detail in git / Cadence.md)
 
+- **Public release prep, repo made public 2026-12-03.** `PR #54` (`public-prep-scrub`,
+  `bdaf6c4`) + `PR #55` (`ci-ruff`, `b08504d`) + `PR #56` (`readme-public`, `c98a389`), merged
+  2026-12-02, `main` `9fc234c`, suite **372**. Pre-flight audit of all 128 commits and 53 PR
+  bodies found no secret ever committed. #54: `deploy/` units templated to `<user>` with
+  `deploy/render.sh` + `deploy/README.md` (round-trip verified against the installed units); LAN
+  addresses removed from docs, example config and userscript; the three root docs moved to
+  `docs/`; MIT `LICENSE`; `config.example.toml` states the API is unauthenticated and LAN-only;
+  token auth added to Deferred. #55: GitHub Actions (ruff + pytest on 3.11/3.13 with ffmpeg and
+  fpcalc), ruff config, lint fixes with no behaviour change, `license = "MIT"` in `pyproject`.
+  Without fpcalc the suite is 368 pass / 4 skipped. #56: README rewritten around what the project
+  does today, with the back-test results (including the rejected graph term and the live
+  tag-poor figure), an architecture diagram, two dashboard screenshots in `docs/img/`, and
+  `.mailmap`. The test fixture `sample.opus` was confirmed to be a synthetic 440 Hz tone.
 - **Roadmap final wave: preview telemetry + acoustic taste vector (gate PASSED, ON at 0.5).**
   `PR #48` (`preview-telemetry`, `5f862ec`) + `PR #49` (`acoustic-taste-vector`, `68bc2d6`), merged
   2026-07-06, `main` `62c4f18`, suite **366**; docs `PR #47` same day. #48 (roadmap #6): additive
