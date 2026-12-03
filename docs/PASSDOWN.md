@@ -312,9 +312,11 @@ that middleware first.)
 ## Deferred — open
 
 - [ ] **Repo description and topics** are still the pre-public ones ("Platform for curating my
-      running playlists", no topics). Owner-only (repo settings). Suggested text is in PR #56's
-      session notes: a one-line description plus `python`, `fastapi`, `sqlite`, `self-hosted`,
-      `music`, `yt-dlp`, `ffmpeg`, `recommender-system`, `llm`, `systemd`.
+      running playlists", no topics). Owner-only (repo settings). Suggested description:
+      "Self-hosted music pipeline for running: YouTube to a tagged, loudness-normalized offline
+      library, with a recommender gated by offline back-tests." Suggested topics: `python`,
+      `fastapi`, `sqlite`, `self-hosted`, `music`, `yt-dlp`, `ffmpeg`, `recommender-system`,
+      `llm`, `systemd`.
 - [ ] **Stale remote branch `recommender-r2-characterize`**: PR #19 merged, but the branch holds
       3 commits that are not in `main`. Left alone during the 2026-12-02 branch cleanup (46 merged
       branches deleted). Inspect, then merge or delete.
