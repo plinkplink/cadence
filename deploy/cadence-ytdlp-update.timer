@@ -1,5 +1,5 @@
 # Run the yt-dlp updater weekly (YouTube breaks yt-dlp often enough to warrant it).
-# Install: copy both unit + timer to /etc/systemd/system/, then:
+# Install: render (see deploy/README.md), copy both unit + timer to /etc/systemd/system/, then:
 #   sudo systemctl daemon-reload && sudo systemctl enable --now cadence-ytdlp-update.timer
 
 [Unit]

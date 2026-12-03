@@ -259,6 +259,14 @@ that middleware first.)
 
 ## Deferred — open
 
+- [ ] **API token auth.** The helper has no authentication and binds `0.0.0.0`: every route,
+      including the `DELETE`s, the librarian-prompt `PUT` and `POST /api/sync-now` (which starts
+      the root `cadence-sync.service` via the sudoers drop-in), is open to anything that can reach
+      the port. Decided 2026-12-02: **LAN-only by design, documented** in the README and
+      `config.example.toml`; a token is backlog, not a blocker. Shape when built: optional
+      `[server].api_token` (unset = today's behaviour), one FastAPI dependency that checks a bearer
+      header on every route except `GET /health`, the userscript sends the header, and the
+      dashboard gets it from a login prompt stored in `localStorage`.
 - [ ] **Rec-engine roadmap, remaining items** (full doc at `~/cadence-rec-engine-roadmap.md`;
       items 1–5+7 shipped 2026-07-05, graph-unlock #45 + chip vocab v2 #46 on 2026-07-06 — the rest
       of the doc is these two): **#6 preview play/skip telemetry** (reserved `play_count` column +

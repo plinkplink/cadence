@@ -1,5 +1,5 @@
 # Cadence helper — FastAPI + in-process worker thread (§8 Phase 1: "Run as a systemd service").
-# Install: copy to /etc/systemd/system/, then:
+# Install: render (see deploy/README.md), copy to /etc/systemd/system/, then:
 #   sudo systemctl daemon-reload && sudo systemctl enable --now cadence
 # Remember to `ufw allow 8765/tcp` (or your [server].port) on the LAN.
 
@@ -10,15 +10,15 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=plink
-WorkingDirectory=/home/plink/Cadence
+User=<user>
+WorkingDirectory=/home/<user>/Cadence
 # The worker shells out to ffmpeg/ffprobe (loudness, BPM, silence-trim) and yt-dlp, which
 # live in ~/.local/bin alongside uv. systemd gives a minimal PATH, so set it explicitly or
 # those subprocesses fail with "binary not found: ffmpeg".
-Environment=HOME=/home/plink
-Environment=PATH=/home/plink/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=HOME=/home/<user>
+Environment=PATH=/home/<user>/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # uv runs the pinned, locked environment; `cadence` is the [project.scripts] entry point.
-ExecStart=/home/plink/.local/bin/uv run cadence
+ExecStart=/home/<user>/.local/bin/uv run cadence
 Restart=on-failure
 RestartSec=5
 

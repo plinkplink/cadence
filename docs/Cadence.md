@@ -209,7 +209,7 @@ max_attempts   = 3          # transient-failure retries before status='error'
 backoff_base_s = 5          # exponential backoff between attempts
 
 [llm]
-base_url      = "http://192.168.50.142:11434/v1"  # Ollama on WSL2 over LAN — confirmed reachable
+base_url      = "http://<wsl-host-lan-ip>:11434/v1"  # Ollama on WSL2 over LAN
 model         = "qwen2.5:7b"
 gateway_token = ""          # optional; only if you front Ollama with an auth proxy
 

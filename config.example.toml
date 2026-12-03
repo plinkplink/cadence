@@ -11,6 +11,8 @@ mp3_bitrate    = "256k"
 yt_dlp_archive = "/home/<user>/cadence/archive.txt"
 
 [server]
+# The API has NO authentication: it is LAN-only by design. Keep it behind your firewall and
+# never forward this port to the internet. Use "127.0.0.1" to restrict it to this machine.
 host = "0.0.0.0"            # Debian LAN host; ufw-allow this port
 port = 8765
 
@@ -19,7 +21,7 @@ max_attempts   = 3          # transient-failure retries before status='error'
 backoff_base_s = 5          # exponential backoff base (seconds) between attempts
 
 [llm]
-base_url      = "http://192.168.50.142:11434/v1"  # Ollama on WSL2 over LAN (Phase 2)
+base_url      = "http://<ollama-host>:11434/v1"  # any OpenAI-compatible endpoint; Ollama on the LAN here
 model         = "qwen3:30b-a3b"  # must be `ollama pull`-ed; needs JSON structured-output support
 gateway_token = ""          # optional; only if you front Ollama with an auth proxy
 

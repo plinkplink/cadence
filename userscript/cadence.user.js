@@ -13,7 +13,7 @@
 /*
  * Cross-box call: an HTTPS YouTube page POSTs to a plain-HTTP LAN host. This works ONLY
  * because GM_xmlhttpRequest is a privileged userscript API that bypasses both CORS and the
- * page's mixed-content policy — load-bearing, not cosmetic (see Cadence.md §3). Do not
+ * page's mixed-content policy — load-bearing, not cosmetic (see docs/Cadence.md §3). Do not
  * "modernise" this to fetch().
  *
  * Set HELPER to your Debian server's LAN address + port ([server] in config.toml).
@@ -21,7 +21,7 @@
 (function () {
   'use strict';
 
-  const HELPER = 'http://192.168.50.112:8765/enqueue'; // Debian helper (this box) : [server].port
+  const HELPER = 'http://<server-lan-ip>:8765/enqueue'; // the Cadence helper: [server].host/port in config.toml
   const BTN_ID = 'cadence-enqueue-btn';
 
   function flash(btn, text, color) {

@@ -1,7 +1,8 @@
 # Cadence — CLI cheatsheet
 
-Practical command reference for operating Cadence on the Debian box. Design lives in
-[Cadence.md](Cadence.md); running build log in [PASSDOWN.md](PASSDOWN.md).
+Practical command reference for operating Cadence on a Debian server. It is written for the
+author's own deployment (checkout at `~/Cadence`, tools in `~/.local/bin`), so adjust paths to
+yours. Design lives in [Cadence.md](Cadence.md); running build log in [PASSDOWN.md](PASSDOWN.md).
 
 **Golden rule:** almost everything needs `~/.local/bin` on PATH (uv, ffmpeg, ffprobe, gh, yt-dlp
 all live there). In a bare shell, prefix commands with `PATH="$HOME/.local/bin:$PATH"`. systemd
@@ -9,7 +10,8 @@ units set this themselves.
 
 Paths on this box: project `~/Cadence` · DB `~/Cadence/var/cadence.db` · library
 `~/Cadence/var/library` · yt-dlp archive `~/Cadence/var/archive.txt` · config `~/Cadence/config.toml`.
-Helper listens on `0.0.0.0:8765` (LAN `192.168.50.112:8765`).
+Helper listens on `0.0.0.0:8765`. The `curl` examples below assume
+`export CADENCE=http://<server-lan-ip>:8765`.
 
 ---
 
@@ -41,7 +43,7 @@ cd ~/Cadence && git checkout main && git pull && ~/.local/bin/uv sync && sudo sy
 
 ```bash
 cd ~/Cadence
-PATH="$HOME/.local/bin:$PATH" uv run pytest -q              # default gate (a): ~52 tests, deterministic
+PATH="$HOME/.local/bin:$PATH" uv run pytest -q              # default gate (a): deterministic, no network
 PATH="$HOME/.local/bin:$PATH" uv run pytest -m smoke -q     # opt-in gate (b): real download/Ollama/network
 PATH="$HOME/.local/bin:$PATH" uv run pytest tests/test_sync.py -q   # one file
 PATH="$HOME/.local/bin:$PATH" uv run pytest -q -k channel   # by keyword
@@ -54,21 +56,21 @@ Smoke needs the LAN Ollama reachable + internet (real yt-dlp). Default suite moc
 
 ```bash
 # From the box (or any LAN host). The Windows ViolentMonkey button does this for you.
-curl -s -X POST http://192.168.50.112:8765/enqueue \
+curl -s -X POST $CADENCE/enqueue \
   -H 'Content-Type: application/json' -d '{"url":"https://www.youtube.com/watch?v=VIDEOID"}'
 
 # Whole playlist (metadata-only expand → enqueues each video through the one path)
-curl -s -X POST http://192.168.50.112:8765/enqueue_playlist \
+curl -s -X POST $CADENCE/enqueue_playlist \
   -H 'Content-Type: application/json' -d '{"url":"https://www.youtube.com/playlist?list=PLAYLISTID"}'
 
-curl -s http://192.168.50.112:8765/health
+curl -s $CADENCE/health
 ```
 > From Windows PowerShell, `curl` is an alias for `Invoke-WebRequest` (different syntax) — use
-> `curl.exe`, and target `192.168.50.112`, not `localhost`.
+> `curl.exe`, and target the server's LAN address, not `localhost`.
 
 Set manual trim points (overrides auto-detect; honored at device export):
 ```bash
-curl -s -X POST http://192.168.50.112:8765/tracks/3/trim \
+curl -s -X POST $CADENCE/tracks/3/trim \
   -H 'Content-Type: application/json' -d '{"trim_start_sec":2.5,"trim_end_sec":210.0}'
 ```
 
@@ -119,8 +121,9 @@ sudo fatlabel /dev/sdX1 RUNPLAYER
 
 Install / reload the udev rule + sync unit (one-time, from the repo):
 ```bash
-sudo cp ~/Cadence/deploy/99-cadence-runplayer.rules /etc/udev/rules.d/ && sudo udevadm control --reload
-sudo cp ~/Cadence/deploy/cadence-sync.service /etc/systemd/system/ && sudo systemctl daemon-reload
+OUT=$(mktemp -d) && ~/Cadence/deploy/render.sh "$OUT"   # fill in the <user> placeholders
+sudo cp "$OUT"/99-cadence-runplayer.rules /etc/udev/rules.d/ && sudo udevadm control --reload
+sudo cp "$OUT"/cadence-sync.service /etc/systemd/system/ && sudo systemctl daemon-reload
 sudo udevadm trigger --action=add /dev/sdc1     # fire the rule without replugging
 ```
 
@@ -142,8 +145,8 @@ curl -s -H "X-API-Key: $K" 'http://127.0.0.1:8384/rest/db/completion?folder=cade
 # Phone side over USB (debugging on): is Syncthing-Fork running? what landed?
 adb shell pidof libsyncthingnative.so; adb shell ls /sdcard/Music/Cadence | wc -l
 ```
-Install (one-time): `sudo cp ~/Cadence/deploy/cadence-phone-sync.{service,timer} /etc/systemd/system/
-&& sudo systemctl daemon-reload && sudo systemctl enable --now cadence-phone-sync.timer`
+Install (one-time, after `deploy/render.sh "$OUT"`): `sudo cp "$OUT"/cadence-phone-sync.{service,timer}
+/etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now cadence-phone-sync.timer`
 
 ---
 

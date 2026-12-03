@@ -1,17 +1,17 @@
 # Cadence Phase 4 — let the unprivileged dashboard trigger the root device-sync oneshot.
 #
-# The helper/dashboard runs as `plink` (cadence.service); cadence-sync.service runs as ROOT
+# The helper/dashboard runs as `<user>` (cadence.service); cadence-sync.service runs as ROOT
 # (it mounts the device itself). The dashboard's "Sync now" button shells out to
 #   sudo systemctl start --no-block cadence-sync.service
-# so `plink` needs NOPASSWD on EXACTLY that command — nothing more. The command match must be
+# so `<user>` needs NOPASSWD on EXACTLY that command — nothing more. The command match must be
 # exact (systemctl resolved to /usr/bin/systemctl on this box: `command -v systemctl`).
 #
-# Install (validate before it takes effect — a broken sudoers file can lock you out):
-#   sudo cp deploy/cadence-sudoers /etc/sudoers.d/cadence
+# Install — render first, see deploy/README.md (validate before it takes effect — a broken sudoers file can lock you out):
+#   sudo cp "$OUT"/cadence-sudoers /etc/sudoers.d/cadence
 #   sudo chmod 0440 /etc/sudoers.d/cadence
 #   sudo visudo -c
 #
 # Without this drop-in, POST /api/sync-now returns 502 and the button reports the failure;
 # device sync still fires automatically on plug-in via the udev rule.
 
-plink ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block cadence-sync.service, /usr/bin/systemctl start cadence-sync.service
+<user> ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block cadence-sync.service, /usr/bin/systemctl start cadence-sync.service
