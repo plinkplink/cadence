@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -112,15 +115,14 @@ def test_load_profile_defaults_on_fresh_db(db):
 
 # ---- roadmap #3: rating recency decay ---------------------------------------
 
-from datetime import datetime, timedelta, timezone
 
 
 def _iso(days_ago: float) -> str:
-    return (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
+    return (datetime.now(UTC) - timedelta(days=days_ago)).isoformat()
 
 
 def test_decay_weight_halflife_and_floor():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     fresh = now.isoformat()
     # A fresh rating is undecayed; one half-life old is ~0.5; a very old one is pinned to the floor.
     assert taste._decay_weight(fresh, now, 180) == pytest.approx(1.0, abs=1e-6)
@@ -133,7 +135,7 @@ def test_decay_weight_halflife_and_floor():
 
 def test_decay_weight_null_feedback_at_is_floor_not_full():
     # NULL policy: an undated rating is treated as *oldest* (floor), not given full weight.
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     assert taste._decay_weight(None, now, 180) == taste._DECAY_FLOOR
     # ...unless decay is disabled, where nothing decays.
     assert taste._decay_weight(None, now, 0) == 1.0
@@ -184,8 +186,6 @@ def test_taste_halflife_days_config_default(cfg):
 
 # ---- roadmap #7: reason chips as a signed taste signal ----------------------
 
-import re
-from pathlib import Path
 
 
 def _row(feedback, *, artist=None, subgenre=None, genre=None, mood=None,

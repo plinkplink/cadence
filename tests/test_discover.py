@@ -136,7 +136,7 @@ def test_config_blocklist_filters_candidates(db, cfg):
         similar=_similar({"Noisia": ["Phace", "Mefjus"]}),
         top_tracks=_top_tracks(), resolve=_resolve(),
     )
-    arts = {r["artist"] for r in _auditions(db)}   # artist is NULL until cleaned — assert via provenance instead
+    # artist is NULL until cleaned, so assert via the enqueue count rather than the rows
     assert result.enqueued == 1                    # only Mefjus survived the guard
 
 
@@ -498,7 +498,8 @@ def test_disliked_seed_fetch_config_gated(db, cfg):
     assert sim.calls == []
     # keyless install (lastfm inactive) also no-ops even with a batch configured.
     keyless = dataclasses.replace(cfg, lastfm=dataclasses.replace(cfg.lastfm, api_key="", enabled=False))
-    keyless = dataclasses.replace(keyless, discovery=dataclasses.replace(keyless.discovery, enabled=True, disliked_seed_batch=5))
+    keyless = dataclasses.replace(
+        keyless, discovery=dataclasses.replace(keyless.discovery, enabled=True, disliked_seed_batch=5))
     assert discover.fetch_disliked_similar(db, keyless, similar=sim) == 0
     assert sim.calls == []
 

@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import logging
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from . import librarian
 from .config import Config
@@ -143,7 +143,7 @@ def _parse_tag_targeted(name: str) -> tuple[str, int] | None:
     whitespace, spaces PRESERVED — tag tokens like ``drum and bass`` are space-form), so the folded
     weight lands on the exact key a candidate's own tag would match."""
     s = (name or "").strip()
-    if len(s) < 5 or not s[:4].lower() == "tag:":
+    if len(s) < 5 or s[:4].lower() != "tag:":
         return None
     body = s[4:]
     sign_ch = body[:1]
@@ -240,7 +240,7 @@ def _parse_iso(ts: str | None) -> datetime | None:
         dt = datetime.fromisoformat(ts)
     except (ValueError, TypeError):
         return None
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
 
 
 def _decay_weight(feedback_at: str | None, now: datetime, halflife_days: float | None) -> float:
@@ -283,7 +283,7 @@ def _deterministic_profile(
     vector with weight ``polarity × |rating| × decay × chip_weight`` — the chip's inherent sentiment,
     scaled by the rating *magnitude* (not sign) so a 👍 "too repetitive" still down-weights
     ``repetitive``. `chip_weight` (config, default 1.0) tunes / disables (0.0) the whole chip term."""
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     tag_acc: Counter[str] = Counter()
     artist_acc: Counter[str] = Counter()
     for row in rows:

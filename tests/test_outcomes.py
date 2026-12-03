@@ -13,7 +13,7 @@ no-op worker, audition rows inserted directly as setup, and the ledger read back
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -214,7 +214,7 @@ def test_metrics_keeprate_and_provenance_grouping(probe, db):
 
 
 def test_metrics_rolling_window(probe, db):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     old = (now - timedelta(days=90)).isoformat()
     recent = (now - timedelta(days=2)).isoformat()
     _seed_ledger(db, [

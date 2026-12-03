@@ -13,7 +13,8 @@ the validate-and-retry logic deterministically without a live Ollama.
 
 from __future__ import annotations
 
-from typing import Callable
+import contextlib
+from collections.abc import Callable
 
 import httpx
 import mutagen
@@ -306,10 +307,8 @@ def write_tags(path, tags: TagSet) -> None:
     if audio is None:
         raise PipelineError(f"mutagen could not open {path} for tagging")
     if audio.tags is None:
-        try:
+        with contextlib.suppress(Exception):  # some formats auto-create on first __setitem__
             audio.add_tags()
-        except Exception:  # some formats auto-create on first __setitem__
-            pass
 
     audio["artist"] = [tags.artist]
     audio["title"] = [tags.title]

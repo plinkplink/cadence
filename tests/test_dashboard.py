@@ -25,7 +25,7 @@ from cadence import app as app_module
 from cadence import art, playlist
 from cadence.app import create_app
 from cadence.db import Database, get_setting, set_setting
-from cadence.librarian import TagSet, _SYSTEM, clean_tags
+from cadence.librarian import _SYSTEM, TagSet, clean_tags
 from cadence.worker import LIBRARIAN_PROMPT_KEY, Worker
 
 FIXTURE_AUDIO = Path(__file__).parent / "fixtures" / "sample.opus"
@@ -517,6 +517,7 @@ def test_discover_refill_503_when_disabled(client):
 
 def test_discover_refill_runs_when_enabled(cfg, monkeypatch):
     import dataclasses
+
     from cadence import discover
     from cadence.discover import RefillResult
 

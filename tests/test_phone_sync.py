@@ -17,8 +17,6 @@ from pathlib import Path
 
 from cadence import phone_sync, sync
 from cadence.config import Config, Phone, load_config
-from cadence.db import Database
-
 from test_sync import _fake_export, _insert_ready, _stub_library_file
 
 

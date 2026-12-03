@@ -46,9 +46,9 @@ import json
 import logging
 import math
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
-from typing import Iterator
+from datetime import UTC, datetime
 
 from . import lastfm, listenbrainz, pipeline, taste, telemetry
 from .config import Config
@@ -73,7 +73,7 @@ class RefillResult:
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _norm(name: str | None) -> str:
@@ -155,7 +155,7 @@ def _consume(
     existing_ids: set[str],
     resolve,
     result: RefillResult,
-    ctx: "ScoringContext",
+    ctx: ScoringContext,
 ) -> None:
     """Drain candidate `sources` round-robin into audition rows, bounded by `refill_batch`.
 
@@ -420,7 +420,7 @@ def _cached_similar(conn, cfg: Config, seed: str, similar) -> list[str]:
 
 def _fresh(fetched_at: str, ttl_days: int) -> bool:
     try:
-        age = datetime.now(timezone.utc) - datetime.fromisoformat(fetched_at)
+        age = datetime.now(UTC) - datetime.fromisoformat(fetched_at)
     except (ValueError, TypeError):
         return False
     return age.days < ttl_days
@@ -454,7 +454,7 @@ class ScoringContext:
     library_counts: Counter[str] = field(default_factory=Counter)
     neighbor_affinity: dict[str, float] = field(default_factory=dict)
     # Roadmap #8: the nearest-centroid acoustic model (None = no coverage yet → term inert).
-    acoustic: "AcousticModel | None" = None
+    acoustic: AcousticModel | None = None
     harmonic_bonus: float = 1.0
     novelty_bonus: float = 0.5
     graph_bonus: float = 0.0

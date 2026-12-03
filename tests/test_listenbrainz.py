@@ -86,7 +86,9 @@ def test_radio_empty_on_bad_json(cfg):
 
 def test_radio_empty_on_missing_payload_shape(cfg):
     # A well-formed 200 that isn't the expected JSPF envelope must not blow up — just [].
-    get = lambda url, *, params=None: json.dumps({"payload": {}}).encode()
+    def get(url, *, params=None):
+        return json.dumps({"payload": {}}).encode()
+
     assert listenbrainz.artist_radio("X", _active(cfg), http_get=get) == []
 
 

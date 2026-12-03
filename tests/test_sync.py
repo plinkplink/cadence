@@ -13,8 +13,6 @@ mounting, no real device). Asserts:
 
 from __future__ import annotations
 
-import shutil
-import subprocess
 from dataclasses import replace
 from pathlib import Path
 
@@ -258,7 +256,7 @@ def test_sync_disambiguates_name_collision(db, cfg, tmp_path):
     _insert_ready(db, youtube_id="secondbbbbb", filepath=_stub_library_file(tmp_path, "2.opus"),
                   created_at="2026-01-02", artist="X", title="Y")
     dest = tmp_path / "device"
-    r = sync.sync_to_device(db, _device_cfg(cfg, size_cap_gb=60), dest, export=_fake_export([]))
+    sync.sync_to_device(db, _device_cfg(cfg, size_cap_gb=60), dest, export=_fake_export([]))
     names = sorted(p.name for p in dest.glob("*.mp3"))
     assert len(names) == 2                       # both tracks landed, neither overwrote the other
     assert "X - Y.mp3" in names                  # one keeps the plain name

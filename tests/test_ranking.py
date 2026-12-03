@@ -14,8 +14,8 @@ from fastapi.testclient import TestClient
 
 from cadence import discover, taste
 from cadence.app import create_app
-from cadence.discover import ScoringContext, score_candidate
 from cadence.db import set_setting
+from cadence.discover import ScoringContext, score_candidate
 
 
 def _set_profile(db, *, tag_weights=None, artist_weights=None):

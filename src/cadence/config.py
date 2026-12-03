@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import tomllib
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -18,7 +18,7 @@ DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "config.toml"
 DEFAULT_ENV_PATH = _PROJECT_ROOT / ".env"
 
 
-@lru_cache(maxsize=None)
+@cache
 def _dotenv(path: Path) -> dict[str, str]:
     """Parse a `.env` (`KEY=VALUE` lines) into a dict — secrets we keep out of config.toml.
 
@@ -191,7 +191,7 @@ class BPM:
 # Part A1 harmonic stride→BPM zones (the search space). The native running band matches exactly;
 # the harmonic zones lean on ×0.5/×1.5/×2 matching to pull in halftime/techno tempos (and recover
 # octave-mis-tagged tracks). Used when config.toml omits `[bpm].presets`.
-_DEFAULT_PRESETS: tuple["BandPreset", ...] = (
+_DEFAULT_PRESETS: tuple[BandPreset, ...] = (
     BandPreset("DnB / footwork — 170–190 (native)", 170, 190, False),
     BandPreset("Halftime / trap — 85–95 (÷2)", 85, 95, True),
     BandPreset("Industrial techno / EBM — 113–127 (Gesaffelstein)", 113, 127, True),

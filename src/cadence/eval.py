@@ -31,7 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from . import discover, taste
 from .config import Config
@@ -58,7 +58,7 @@ def _is_tag_poor(row: dict) -> bool:
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _rated_rows(conn) -> list[dict]:

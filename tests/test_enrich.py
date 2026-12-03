@@ -9,6 +9,8 @@ file, the pass is idempotent, and one processor failing doesn't block the others
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -16,10 +18,8 @@ from pathlib import Path
 import mutagen
 import pytest
 
-import dataclasses
-import json
-
 from cadence import art, dedup, pipeline
+from cadence.config import Config
 from cadence.enqueue import enqueue
 from cadence.librarian import (
     Characterization,
@@ -90,7 +90,7 @@ def _fake_lastfm(artist, cfg):
     return ["pop", "80s", "dance"]
 
 
-def _active_lastfm(cfg) -> "type(cfg)":
+def _active_lastfm(cfg: Config) -> Config:
     """A copy of cfg with the Last.fm pass active (key present), for the populate-tags tests."""
     return dataclasses.replace(cfg, lastfm=dataclasses.replace(cfg.lastfm, api_key="k", enabled=True))
 
